@@ -285,3 +285,50 @@ Variables (environment `production`):
 
 Первый деплой можно запустить вручную: Actions → CI / Deploy → Run workflow
 (ветка `main`).
+
+### Перезапуск очереди ЭДО при каждом деплое (с 0.47.2)
+
+После переключения `current` и reload PHP-FPM скрипт автоматически выполняет:
+
+```bash
+sudo -u www-data php /var/www/autoremhub/current/api/artisan queue:restart
+sudo -u www-data php /var/www/autoremhub/current/api/artisan edo:queue-check --queue=edo --timeout=90
+```
+
+`queue:restart` даёт воркерам завершить текущие задания. Supervisor должен
+запускать их снова с `autorestart=true` и путём **через `current`**.
+Проверка ставит служебное задание в `edo`: оно не вызывает СБИС и не меняет
+документы, а сообщает PID и Git SHA воркера. Деплой считается успешным только
+после ответа от нового релиза. Ошибки не скрываются предупреждениями.
+При отсутствии ответа проверьте, не занята ли очередь длительными заданиями,
+а также Supervisor и общее хранилище кеша CLI/воркеров (`CACHE_STORE=database`).
+
+Пример конфигурации `/etc/supervisor/conf.d/autoremhub-edo.conf`
+(если на сервере ещё не настроено управление воркером):
+
+```ini
+[program:autoremhub-edo]
+directory=/var/www/autoremhub/current/api
+command=/usr/bin/php /var/www/autoremhub/current/api/artisan queue:work --queue=edo --sleep=3 --tries=3 --max-time=3600
+user=www-data
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+stopwaitsecs=3600
+redirect_stderr=true
+stdout_logfile=/var/www/autoremhub/shared/storage/logs/queue-edo.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+```
+
+После изменения конфигурации Supervisor от администратора сервера:
+
+```bash
+sudo supervisorctl reread
+sudo supervisorctl update
+sudo supervisorctl status autoremhub-edo
+```
+
+Один `queue:restart` не создаёт отсутствующий воркер. Новый `edo:queue-check`
+обнаруживает такой случай и возвращает ошибку, а не ложный успешный деплой.
