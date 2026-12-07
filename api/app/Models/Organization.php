@@ -67,6 +67,11 @@ final class Organization extends Entity
 
     public function isRegisteredInEdo(): bool
     {
+        if ($this->edo_provider === EdoProviderEnum::Sbis) {
+            return trim((string) $this->edo_client_id) !== ''
+                && (string) $this->edo_refresh_token !== '';
+        }
+
         return $this->edo_client_id !== null && $this->edo_edi_code !== null;
     }
 
@@ -77,6 +82,17 @@ final class Organization extends Entity
     public function edoProvider(): ?EdoProviderEnum
     {
         return $this->edo_provider;
+    }
+
+    /** Идентичность кабинета не зависит от пароля или краткоживущей сессии. */
+    public function edoAccountKey(): ?string
+    {
+        $login = trim((string) $this->edo_client_id);
+        if ($this->edo_provider === null || $login === '') {
+            return null;
+        }
+
+        return hash('sha256', $this->edo_provider->value . ':' . $login);
     }
 
     public function markupPercent(): float

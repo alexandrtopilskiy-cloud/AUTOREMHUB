@@ -44,7 +44,8 @@ final class EdoClosingDocumentsService
         private readonly WorkOrderBuilder $workOrderBuilder,
         private readonly InvoiceBuilder $invoiceBuilder,
         private readonly UpdBuilder $updBuilder,
-    ) {}
+    ) {
+    }
 
     /**
      * @return array<string, string> номер документа → итог (written | skipped | validated | error: …)
@@ -149,18 +150,13 @@ final class EdoClosingDocumentsService
 
     private function record(RepairRequest $request, RequestDocument $document, Organization $sender, Organization $receiver): EdoDocument
     {
-        /** @var EdoDocument $edo */
-        $edo = EdoDocument::query()->firstOrNew([
-            'source_type' => RequestDocument::class,
-            'source_id'   => $document->id,
-        ]);
-
         $provider = $this->dispatcher->providerFor($sender);
-        if ($edo->exists && $edo->provider !== $provider) {
-            // Сменился оператор — документ у нового оператора создаётся заново.
-            $edo->external_id = null;
-            $edo->external_uuid = null;
-        }
+        /** @var EdoDocument $edo */
+        $edo = EdoDocument::query()->forSenderAccount($sender, $provider)
+            ->firstOrNew([
+                'source_type' => RequestDocument::class,
+                'source_id' => $document->id,
+            ]);
 
         $edo->fill([
             'tenant_id'       => $request->tenant_id,

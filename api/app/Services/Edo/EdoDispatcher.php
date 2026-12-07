@@ -28,7 +28,8 @@ final class EdoDispatcher
         private readonly EdoRuClientFactory $edoRuClientFactory,
         private readonly Upd503Builder $upd503Builder,
         private readonly DiadocClientFactory $diadocClientFactory,
-    ) {}
+    ) {
+    }
 
     /**
      * Оператор ЭДО для организации: выбранный в .env (EDO_PROVIDER) — один на
@@ -52,7 +53,28 @@ final class EdoDispatcher
 
         return $provider !== EdoProvider::None
             && $org->edo_provider === $provider
-            && trim((string) $org->edo_client_id) !== '';
+            && trim((string) $org->edo_client_id) !== ''
+            && ($provider !== EdoProvider::Sbis || (string) $org->edo_refresh_token !== '');
+    }
+
+    /** @return array<string, mixed> Подключение только к выбранному оператору. */
+    public function connectionInfo(?Organization $org): array
+    {
+        $provider = $org !== null
+            ? $this->providerFor($org)
+            : (EdoProvider::tryFrom((string) config('edo.default')) ?? EdoProvider::None);
+        $sameProvider = $org !== null && $org->edo_provider === $provider;
+
+        return [
+            'provider' => $provider->value,
+            'providerLabel' => $provider->label(),
+            'mock' => (bool) config('edo.mock', true),
+            'organization' => $org?->name,
+            'connected' => $org !== null && $this->isConnected($org),
+            'login' => $sameProvider ? $org->edo_client_id : null,
+            'ediCode' => $sameProvider ? $org->edo_edi_code : null,
+            'connectedAt' => $sameProvider ? $org->edo_registered_at?->toISOString() : null,
+        ];
     }
 
     /**

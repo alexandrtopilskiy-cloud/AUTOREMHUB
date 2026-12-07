@@ -68,6 +68,7 @@ export default {
     data() {
         return {
             rows: [],
+            connection: null,
             loading: true,
             error: "",
             filters: {},
@@ -81,6 +82,9 @@ export default {
         };
     },
     computed: {
+        canConnect() {
+            return ["sbis", "diadoc"].includes(this.connection?.provider);
+        },
         listed() {
             const { key, desc } = this.sort;
             return this.rows
@@ -111,7 +115,9 @@ export default {
             this.loading = true;
             this.error = "";
             try {
-                await marketplaceApi.refreshSbisChanges();
+                if (this.connection?.connected && this.connection.provider === "sbis") {
+                    await marketplaceApi.refreshSbisChanges();
+                }
             } catch (error) {
                 this.error = "СБИС: " + (error.message || "не удалось получить изменения");
             }
@@ -119,11 +125,18 @@ export default {
         },
         async load(resetError = true) {
             this.loading = true;
+            this.rows = [];
+            this.connection = null;
+            this.selection = "";
+            this.signing = null;
             if (resetError) this.error = "";
             try {
                 const response = await marketplaceApi.listEdoDocuments();
+                this.connection = response.connection;
                 const documents = response.documents?.data ?? response.documents;
-                this.rows = Array.isArray(documents) ? documents : [];
+                this.rows = this.connection?.connected && Array.isArray(documents)
+                    ? documents
+                    : [];
             } catch (error) {
                 this.error = error.message || "Не удалось загрузить документы ЭДО";
             } finally {
@@ -205,6 +218,7 @@ export default {
                     {{ loading ? "Загрузка…" : "Обновить" }}
                 </button>
                 <button
+                    v-if="canConnect"
                     class="ghost-btn edo-settings-btn"
                     title="Настройки подключения к ЭДО"
                     aria-label="Настройки подключения к ЭДО"
@@ -214,8 +228,9 @@ export default {
                 </button>
             </div>
         </div>
-        <p class="list-hint">
-            Только документы, переданные оператору ЭДО · новые сверху · клик по
+        <p v-if="connection?.connected" class="list-hint">
+            {{ connection.providerLabel }} · {{ connection.organization }} ·
+            {{ connection.login }} · новые сверху · клик по
             заголовку — сортировка
             <template v-if="waitingForMe">
                 · <strong class="edo-waiting">ждут вашего действия: {{ waitingForMe }}</strong>
@@ -223,7 +238,19 @@ export default {
         </p>
         <div v-if="error" class="edo-error">{{ error }}</div>
         <div v-if="notice" class="edo-notice">{{ notice }}</div>
-        <div class="registry-wrap">
+        <div v-if="connection && !connection.connected" class="empty-state edo-connection-prompt">
+            <h3>{{ connection.provider === "none" ? "ЭДО отключено" : `Подключите ${connection.providerLabel}` }}</h3>
+            <p v-if="connection.provider === 'sbis'">
+                Кабинет СБИС организации {{ connection.organization || "не указан" }} не подключён.
+                Получите логин и пароль кабинета СБИС у администратора вашей организации
+                и введите их в настройках. До подключения документы не отображаются.
+            </p>
+            <p v-else>Для отображения документов подключите организацию к выбранному оператору ЭДО.</p>
+            <button v-if="canConnect" type="button" class="primary-btn" @click="showSettings = true">
+                {{ connection.provider === "sbis" ? "Ввести логин и пароль СБИС" : "Подключить ЭДО" }}
+            </button>
+        </div>
+        <div v-if="connection?.connected" class="registry-wrap">
             <table class="registry edo-table">
                 <thead>
                     <tr>
@@ -327,7 +354,7 @@ export default {
                 </tbody>
             </table>
         </div>
-        <div v-if="!listed.length" class="empty-state">
+        <div v-if="!listed.length && (loading || connection?.connected)" class="empty-state">
             <h3>{{ loading ? "Загружаем документы…" : "Документов ЭДО пока нет" }}</h3>
             <p>
                 {{
@@ -445,5 +472,10 @@ export default {
 .edo-settings-btn {
     min-width: 40px;
     padding-inline: 8px;
+}
+
+.edo-connection-prompt {
+    max-width: 660px;
+    margin: 24px auto;
 }
 </style>

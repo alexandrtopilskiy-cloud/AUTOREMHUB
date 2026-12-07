@@ -216,6 +216,7 @@ final class EdoDocumentControllerTest extends TestCase
             'settlement_account' => '40817810000000000001',
             'correspondent_account' => '30101810400000000225',
             'tax_regime' => 'osn', 'vat_rate' => 20.00,
+            'edo_provider' => 'sberkorus', 'edo_client_id' => 'test-account',
         ]);
 
         $user = User::query()->create([

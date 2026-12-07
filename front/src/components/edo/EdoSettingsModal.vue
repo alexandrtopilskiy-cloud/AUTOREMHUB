@@ -5,7 +5,7 @@ import { marketplaceApi } from "../../api/marketplace";
 
 /*
  * Подключение организации пользователя к оператору ЭДО (EDO_PROVIDER на сервере):
- *  - СБИС: логин и пароль кабинета СБИС + идентификатор участника ЭДО;
+ *  - СБИС: только логин и пароль кабинета СБИС;
  *  - Диадок: BoxId и refresh token.
  */
 const emit = defineEmits(["close", "connected"]);
@@ -15,12 +15,12 @@ const clientId = ref("");
 const refreshToken = ref("");
 const login = ref("");
 const password = ref("");
-const ediCode = ref("");
 const submitting = ref(false);
 const error = ref("");
 const success = ref("");
 
 const isSbis = computed(() => settings.value?.provider === "sbis");
+const isDiadoc = computed(() => settings.value?.provider === "diadoc");
 
 const submitButtonText = computed(() => {
     return submitting.value ? "Подключение..." : "Подключить";
@@ -28,9 +28,10 @@ const submitButtonText = computed(() => {
 
 const isFormValid = computed(() => {
     if (isSbis.value) {
-        return login.value.trim() !== "" && (password.value.trim() !== "" || settings.value?.connected);
+        return login.value.trim() !== "" && (password.value !== ""
+            || (settings.value?.connected && login.value.trim() === settings.value.login));
     }
-    return clientId.value.trim() !== "" && refreshToken.value.trim() !== "";
+    return isDiadoc.value && clientId.value.trim() !== "" && refreshToken.value.trim() !== "";
 });
 
 const submitBtnClass = computed(() => ({
@@ -42,7 +43,6 @@ onMounted(async () => {
     try {
         settings.value = await marketplaceApi.getEdoSettings();
         login.value = settings.value?.login || "";
-        ediCode.value = settings.value?.ediCode || "";
     } catch (e) {
         error.value = e.message;
     }
@@ -63,7 +63,6 @@ const submit = async () => {
             const result = await marketplaceApi.connectSbisOrganization({
                 login: login.value.trim(),
                 password: password.value,
-                ediCode: ediCode.value.trim(),
             });
             success.value = result?.message || "Организация подключена к СБИС";
         } else {
@@ -118,13 +117,9 @@ const submit = async () => {
                         />
                     </label>
 
-                    <label class="field">
-                        <span>Идентификатор участника ЭДО</span>
-                        <input v-model="ediCode" type="text" placeholder="Например: 2BE1234567890123456789012345678901" />
-                    </label>
                 </template>
 
-                <template v-else>
+                <template v-else-if="isDiadoc">
                     <p class="hint">
                         Введите данные из Кабинета интегратора Контура. Токен будет
                         зашифрован и сохранен в базе данных.

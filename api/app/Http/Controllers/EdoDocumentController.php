@@ -25,6 +25,7 @@ use App\Services\Edo\Drivers\Sbis\SbisChangesPuller;
 use App\Services\Edo\Drivers\Sbis\SbisDocumentWorkflow;
 use App\Services\Edo\EdoPaperCopyService;
 use App\Services\Edo\EdoService;
+use App\Services\Edo\EdoDispatcher;
 use App\Services\MediaService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -36,7 +37,8 @@ final class EdoDocumentController
     public function __construct(
         private readonly EdoService $service,
         private readonly MediaService $media,
-    ) {}
+    ) {
+    }
 
     /** Сколько последних документов отдаёт реестр «Документы ЭДО». */
     private const LIST_LIMIT = 1000;
@@ -48,24 +50,9 @@ final class EdoDocumentController
      */
     public function index(Request $request): JsonResponse
     {
-        $organizationId = $request->user()->organization_id;
-        $unsent = [
-            EdoDocumentStatus::Draft->value,
-            EdoDocumentStatus::ToSign->value,
-            EdoDocumentStatus::Prepared->value,
-            EdoDocumentStatus::WaitingForSend->value,
-        ];
-
-        $query = EdoDocument::query()
-            ->where(function ($q) use ($organizationId, $unsent) {
-                $q
-                    ->where('organization_id', $organizationId)
-                    ->orWhere(fn ($incoming) => $incoming
-                        ->where('counterparty_id', $organizationId)
-                        ->whereNotIn('status', $unsent));
-            })
-            ->where('provider', '<>', EdoProvider::None->value)
+        $query = EdoDocument::visibleTo($request->user())
             ->whereNotNull('external_id')
+            ->where('external_id', '<>', '')
             ->whereRaw("coalesce(meta->>'mock', 'false') <> 'true'")
             ->with(['counterparty', 'organization', 'payloadAttachment'])
             ->orderByDesc('created_at')
@@ -88,6 +75,7 @@ final class EdoDocumentController
 
         return response()->json([
             'documents' => EdoDocumentResource::collection($documents),
+            'connection' => app(EdoDispatcher::class)->connectionInfo($request->user()->organization),
         ]);
     }
 
@@ -177,7 +165,12 @@ final class EdoDocumentController
     {
         $organization = Organization::query()->findOrFail($request->user()->organization_id);
 
-        if ((bool) config('edo.mock', true) || $organization->edo_provider !== EdoProvider::Sbis || $organization->edo_client_id === null) {
+        $dispatcher = app(EdoDispatcher::class);
+        if (
+            (bool) config('edo.mock', true)
+            || $dispatcher->providerFor($organization) !== EdoProvider::Sbis
+            || !$dispatcher->isConnected($organization)
+        ) {
             return response()->json(['documents' => 0, 'matched' => 0, 'skipped' => true]);
         }
 
@@ -209,7 +202,10 @@ final class EdoDocumentController
             ->where('tenant_id', $dto->tenantId)
             ->firstOrFail();
 
-        if ($counterparty->edo_edi_code === null || $counterparty->edo_edi_code === '') {
+        if (
+            app(EdoDispatcher::class)->providerFor($request->user()->organization) !== EdoProvider::Sbis
+            && trim((string) $counterparty->edo_edi_code) === ''
+        ) {
             throw new ApiException(
                 422,
                 'EDO_COUNTERPARTY_NOT_REGISTERED',
@@ -361,15 +357,7 @@ final class EdoDocumentController
 
     public function retry(Request $request, string $uuid): JsonResponse
     {
-        $user = $request->user();
-        $document = EdoDocument::query()
-            ->where('uuid', $uuid)
-            ->where(function ($q) use ($user) {
-                $q
-                    ->where('organization_id', $user->organization_id)
-                    ->orWhere('counterparty_id', $user->organization_id);
-            })
-            ->firstOrFail();
+        $document = EdoDocument::resolveForUser($request->user(), $uuid);
 
 
         if (!in_array($document->status, [EdoDocumentStatus::Rejected, EdoDocumentStatus::Unknown], true)) {
