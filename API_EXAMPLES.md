@@ -990,3 +990,33 @@ Camry и ввести новый кузов AXV70A. Полное совпаде�
 вложения, полученные через `/api/edo/documents/{uuid}/sbis/prepare`.
 Для `/api/requests/{id}/edo/prepare` подсказка `signatureHint=sbis_prepare`
 обозначает этот порядок, а не подписание предварительного XML напрямую.
+
+## СБИС: подготовка подписи (0.47.3)
+
+```http
+POST /api/edo/documents/{uuid}/sbis/prepare
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"certificate_thumbprint":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+```
+
+Интерфейс передаёт отпечаток выбранного сертификата КриптоПро (40 или 64
+hex-символа), сервер передаёт его в действие СБИС. Сервер читает актуальные
+этап и редакцию, возвращает только требуемые файлы в `attachments[]`.
+Не подписывайте локальный прежний XML вместо возвращённых байтов.
+
+Если действие уже подтверждено СБИС, ответ — `alreadyCompleted=true`
+и `document` с актуальным статусом. Подпись и повторная отправка не нужны.
+В остальных случаях контракт `attachments[{id,name,content}]` сохранён;
+`content` — Base64. Запрос `/sbis/execute` с `signatures[{id,signature}]`
+не меняется: сервер загружает CMS через `СБИС.ЗаписатьВложение`, затем
+выполняет действие указанной редакции/этапа.
+
+Основные ошибки: `EDO_NO_ACTION`, `EDO_AMBIGUOUS_STAGE`,
+`EDO_NO_SIGNATURE_REQUIRED`, `EDO_NOTHING_TO_SIGN`,
+`EDO_ATTACHMENT_CONTENT_MISSING` (422), `EDO_REVISION_CHANGED` и
+`EDO_STAGE_CHANGED` (409), `EDO_ACTION_NOT_CONFIRMED` (422).
+Последняя не означает успех: нужно обновить статус из СБИС, а не менять
+его вручную. Полная диагностика структуры RPC — в канале `edo`,
+со скрытыми бинарными данными, подписями и секретами.

@@ -84,6 +84,10 @@ export default {
             this.step = "Отправляем запрос в СБИС…";
             try {
                 const response = await marketplaceApi.prepareSbisSigning(this.document.id);
+                if (response.alreadyCompleted) {
+                    this.$emit("signed", response.document);
+                    return;
+                }
                 this.check = response.check || null;
                 if (response.document) this.$emit("checked", response.document);
             } catch (error) {
@@ -99,7 +103,11 @@ export default {
             this.error = "";
             try {
                 this.step = "Готовим документ в СБИС…";
-                const prepared = await marketplaceApi.prepareSbisSigning(this.document.id);
+                const prepared = await marketplaceApi.prepareSbisSigning(this.document.id, this.selected.thumbprint);
+                if (prepared.alreadyCompleted) {
+                    this.$emit("signed", prepared.document);
+                    return;
+                }
                 this.step = `Подписываем вложения (${prepared.attachments.length})… Подтвердите доступ к ключу, если КриптоПро спросит`;
                 const signatures = await signAttachments(this.selected, prepared.attachments);
                 this.step = `СБИС: «${prepared.action}»…`;

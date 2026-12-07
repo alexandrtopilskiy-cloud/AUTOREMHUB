@@ -29,7 +29,8 @@ final class SbisClient
         private readonly Organization $organization,
         private readonly int $timeout = 30,
         private readonly int $connectTimeout = 10,
-    ) {}
+    ) {
+    }
 
     /**
      * Выполняет JSON-RPC запрос к СБИС. При истёкшей сессии один раз
@@ -50,7 +51,22 @@ final class SbisClient
             $response = $this->rawRequest($method, $params, $this->sessionId());
         }
 
-        return $this->decode($response);
+        $result = $this->decode($response);
+        if (
+            in_array($method, [
+            'СБИС.ПрочитатьДокумент', 'СБИС.ПодготовитьДействие',
+            'СБИС.ЗаписатьВложение', 'СБИС.ВыполнитьДействие',
+            ], true)
+        ) {
+            Log::channel('edo')->info('SBIS: RPC result', [
+                'organization_id' => $this->organization->id,
+                'method' => $method,
+                'request' => SbisLogPayload::redact($params),
+                'response' => SbisLogPayload::redact($result),
+            ]);
+        }
+
+        return $result;
     }
 
     /**

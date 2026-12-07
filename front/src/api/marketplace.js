@@ -12,6 +12,8 @@ import { roleLabels, requestFields } from "../data/permissions.js";
 
 /** Таймаут для загрузки файлов — 3 минуты. */
 const UPLOAD_TIMEOUT_MS = 180_000;
+/** Подготовка/подпись СБИС выполняет несколько последовательных RPC и скачивает файлы. */
+const EDO_RPC_TIMEOUT_MS = 180_000;
 
 /** Формат номера заявки: ZR-000001 и более. */
 const REQUEST_NUMBER_PATTERN = /^ZR-\d{6,}$/;
@@ -1548,8 +1550,12 @@ export const marketplaceApi = {
     },
 
     /** СБИС: подготовить подписание документа, вернёт вложения (base64) для подписи. */
-    prepareSbisSigning(uuid) {
-        return http.request(`/edo/documents/${uuid}/sbis/prepare`, { method: "POST" });
+    prepareSbisSigning(uuid, certificateThumbprint = "") {
+        return http.request(`/edo/documents/${uuid}/sbis/prepare`, {
+            method: "POST",
+            timeoutMs: EDO_RPC_TIMEOUT_MS,
+            body: certificateThumbprint ? { certificate_thumbprint: certificateThumbprint } : {},
+        });
     },
 
     /**
@@ -1560,6 +1566,7 @@ export const marketplaceApi = {
     executeSbisSigning(uuid, signatures) {
         return http.request(`/edo/documents/${uuid}/sbis/execute`, {
             method: "POST",
+            timeoutMs: EDO_RPC_TIMEOUT_MS,
             body: { signatures },
         });
     },
