@@ -38,6 +38,10 @@ final class SbisSigningTest extends TestCase
         $document = $this->document($sender, $receiver);
 
         Http::fake(fn (HttpRequest $request) => match ($request['method']) {
+            'СБИС.ПрочитатьДокумент' => Http::response(['result' => [
+                'Этап' => [['Идентификатор' => 'stage-1', 'Название' => 'Отправка',
+                    'Действие' => [['Название' => 'Отправить']]]],
+            ]]),
             'СБИС.ПодготовитьДействие' => Http::response(['jsonrpc' => '2.0', 'result' => [
                 'Этап' => [[
                     'Идентификатор' => 'stage-1',
@@ -73,6 +77,10 @@ final class SbisSigningTest extends TestCase
         $document = $this->document($sender, $receiver);
 
         Http::fake(fn (HttpRequest $request) => match ($request['method']) {
+            'СБИС.ПрочитатьДокумент' => Http::response(['result' => [
+                'Этап' => [['Идентификатор' => 'stage-1', 'Название' => 'Отправка',
+                    'Действие' => [['Название' => 'Отправить']]]],
+            ]]),
             'СБИС.ПодготовитьДействие' => Http::response(['jsonrpc' => '2.0', 'result' => [
                 'Идентификатор' => 'sbis-1',
                 'Этап' => [[
@@ -86,6 +94,7 @@ final class SbisSigningTest extends TestCase
                 'Идентификатор' => 'sbis-1',
                 'Состояние'     => ['Код' => '2', 'Название' => 'Отправлен'],
             ]]),
+            'СБИС.ЗаписатьВложение' => Http::response(['result' => ['Идентификатор' => 'sbis-1']]),
             default => Http::response(['jsonrpc' => '2.0', 'error' => ['message' => 'unexpected ' . $request['method']]], 500),
         });
 
@@ -105,8 +114,9 @@ final class SbisSigningTest extends TestCase
 
         Http::assertSent(fn (HttpRequest $request) => $request['method'] === 'СБИС.ВыполнитьДействие'
             && $request['params']['Документ']['Идентификатор'] === 'sbis-1'
-            && $request['params']['Документ']['Этап']['Идентификатор'] === 'stage-1'
-            && $request['params']['Документ']['Этап']['Вложение'][0]['Подпись'][0]['Файл']['ДвоичныеДанные'] === 'U0lH');
+            && $request['params']['Документ']['Этап']['Идентификатор'] === 'stage-1');
+        Http::assertSent(fn (HttpRequest $request) => $request['method'] === 'СБИС.ЗаписатьВложение'
+            && $request['params']['Документ']['Вложение'][0]['Подпись'][0]['Файл']['ДвоичныеДанные'] === 'U0lH');
         $this->assertNotNull($document->fresh()->sent_at);
     }
 

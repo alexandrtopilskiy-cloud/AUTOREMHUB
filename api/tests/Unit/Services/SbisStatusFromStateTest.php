@@ -14,6 +14,10 @@ final class SbisStatusFromStateTest extends TestCase
     {
         $cases = [
             ['Отправлен', 'sender', EdoDocumentStatus::Sended],
+            ['Подготовлен к отправке', 'sender', EdoDocumentStatus::Draft],
+            ['Готов к отправке', 'sender', EdoDocumentStatus::Draft],
+            ['Ожидает отправки', 'sender', EdoDocumentStatus::Draft],
+            ['На подписании', 'sender', EdoDocumentStatus::ToSign],
             ['Доставлен', 'sender', EdoDocumentStatus::Delivered],
             ['Требует утверждения', 'receiver', EdoDocumentStatus::Received],
             ['Ожидает ответа', 'sender', EdoDocumentStatus::Delivered],

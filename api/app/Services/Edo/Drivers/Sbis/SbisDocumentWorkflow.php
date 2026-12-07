@@ -94,42 +94,81 @@ final class SbisDocumentWorkflow
     /**
      * Подготовка подписания. Возвращает вложения, которые нужно подписать.
      *
-     * @return array{side: string, action: string, stage: string, attachments: array<int, array{id: string, name: string, content: string}>}
+     * @return array{alreadyCompleted: true}|array{side: string, action: string, stage: string, attachments: array}
      */
-    public function prepare(EdoDocument $document, Organization $actor): array
+    public function prepare(EdoDocument $document, Organization $actor, ?string $thumbprint = null): array
     {
         $side = $this->assertSbis($document, $actor);
         $documentId = $this->documentId($document, $side);
         $client = $this->clients->make($actor);
-
-        $stage = $side === self::SENDER
-            ? ['Название' => 'Отправка', 'Действие' => [['Название' => 'Отправить']]]
-            : $this->receiverStage($client->readDocument($documentId));
-
-        $prepared = $client->request('СБИС.ПодготовитьДействие', [
-            'Документ' => ['Идентификатор' => $documentId, 'Этап' => $stage],
-        ]);
-
-        $preparedStage = $this->first($prepared['Этап'] ?? null) ?? [];
+        // Старую подготовку нельзя использовать после ошибки или повторного запроса.
+        $meta = $this->meta($document);
+        unset($meta['sign']);
+        $document->forceFill(['meta' => $meta])->save();
+        $read = SbisSigningResponse::document($client->readDocument($documentId));
+        if ($this->completed($document, $read, $side)) {
+            return ['alreadyCompleted' => true];
+        }
+        $revisionId = SbisSigningResponse::revision($read);
+        $stage = $this->signingStage($read, $side);
+        if ($thumbprint !== null && $thumbprint !== '') {
+            $stage['Действие'][0]['Сертификат'] = ['Отпечаток' => $thumbprint];
+        }
+        $prepared = SbisSigningResponse::document($client->request('СБИС.ПодготовитьДействие', [
+            'Документ' => [...SbisSigningResponse::address($documentId, $revisionId), 'Этап' => $stage],
+        ]));
+        if ($this->completed($document, $prepared, $side)) {
+            return ['alreadyCompleted' => true];
+        }
+        $preparedRevision = SbisSigningResponse::revision($prepared);
+        if ($revisionId !== '' && $preparedRevision !== '' && $revisionId !== $preparedRevision) {
+            throw new ApiException(409, 'EDO_REVISION_CHANGED', 'Редакция документа в СБИС изменилась. Подготовьте подпись заново.');
+        }
+        $revisionId = $preparedRevision !== '' ? $preparedRevision : $revisionId;
+        $preparedStage = SbisSigningResponse::stage($prepared, $stage);
+        if ($preparedStage === [] && $this->list($prepared['Этап'] ?? []) !== []) {
+            throw new ApiException(409, 'EDO_STAGE_CHANGED', 'СБИС подготовил другой этап. Обновите документ.');
+        }
+        $preparedActions = $this->list($preparedStage['Действие'] ?? []);
+        if ($preparedActions !== []) {
+            $matching = array_values(array_filter($preparedActions, static fn (array $action): bool =>
+                ($action['Название'] ?? '') === $stage['Действие'][0]['Название']));
+            if ($matching === []) {
+                throw new ApiException(409, 'EDO_STAGE_CHANGED', 'СБИС подготовил другое действие. Обновите документ.');
+            }
+            if (($matching[0]['ТребуетПодписания'] ?? '') === 'Нет') {
+                throw new ApiException(422, 'EDO_NO_SIGNATURE_REQUIRED', 'Доступное действие в СБИС не требует подписи.');
+            }
+        }
         $stageId = (string) ($preparedStage['Идентификатор'] ?? ($stage['Идентификатор'] ?? ''));
         $stageName = (string) ($preparedStage['Название'] ?? $stage['Название'] ?? '');
-        $action = (string) ($this->first($preparedStage['Действие'] ?? null)['Название'] ?? $stage['Действие'][0]['Название']);
-
-        $attachments = [];
-        foreach ($this->list($preparedStage['Вложение'] ?? ($prepared['Вложение'] ?? [])) as $attachment) {
-            $id = (string) ($attachment['Идентификатор'] ?? '');
-            $file = is_array($attachment['Файл'] ?? null) ? $attachment['Файл'] : [];
-            $content = (string) ($file['ДвоичныеДанные'] ?? '');
-            if ($content === '' && ($file['Ссылка'] ?? '') !== '') {
-                $content = $client->downloadBase64((string) $file['Ссылка']);
+        $action = (string) $stage['Действие'][0]['Название'];
+        $rows = SbisSigningResponse::attachments($prepared, $preparedStage);
+        if (!$this->hasSigningFiles($rows)) {
+            // Повторно читаем только после подготовки: локальный PDF/старый XML подписывать нельзя.
+            $fresh = SbisSigningResponse::document($client->readDocument($documentId));
+            if ($this->completed($document, $fresh, $side)) {
+                return ['alreadyCompleted' => true];
             }
-            if ($id === '' || $content === '') {
-                continue;
+            $freshRevision = SbisSigningResponse::revision($fresh);
+            if ($revisionId !== '' && $freshRevision !== '' && $revisionId !== $freshRevision) {
+                throw new ApiException(409, 'EDO_REVISION_CHANGED', 'Редакция документа в СБИС изменилась. Подготовьте подпись заново.');
             }
-            $attachments[] = ['id' => $id, 'name' => (string) ($file['Имя'] ?? $attachment['Название'] ?? $id), 'content' => $content];
+            $revisionId = $freshRevision !== '' ? $freshRevision : $revisionId;
+            $freshStage = SbisSigningResponse::stage($fresh, ['Идентификатор' => $stageId, 'Название' => $stageName]);
+            if ($freshStage === [] && $this->list($fresh['Этап'] ?? []) !== []) {
+                throw new ApiException(409, 'EDO_STAGE_CHANGED', 'Этап документа в СБИС изменился. Подготовьте подпись заново.');
+            }
+            $rows = array_replace_recursive(SbisSigningResponse::attachments($fresh, $freshStage), $rows);
         }
-
+        $attachments = $this->signingFiles($rows, $client);
         if ($attachments === []) {
+            Log::channel('edo')->warning('SBIS: нет вложений для подписи после повторного чтения', [
+                'organization_id' => $actor->id, 'document_id' => $documentId,
+                'revision_id' => $revisionId, 'stage_id' => $stageId,
+                'stage_count' => count($this->list($prepared['Этап'] ?? [])),
+                'response' => SbisLogPayload::redact($prepared),
+            ]);
             throw new ApiException(422, 'EDO_NOTHING_TO_SIGN', 'СБИС не вернул вложений для подписи. Проверьте документ в СБИС.');
         }
 
@@ -138,11 +177,15 @@ final class SbisDocumentWorkflow
             'sign' => [
                 'side'        => $side,
                 'documentId'  => $documentId,
+                'revisionId'  => $revisionId,
                 'stageId'     => $stageId,
                 'stageName'   => $stageName,
                 'action'      => $action,
                 'attachments' => array_column($attachments, 'id'),
                 'preparedAt'  => now()->toISOString(),
+                'certificate' => $thumbprint,
+                'actorId' => $actor->id,
+                'accountKey' => $actor->edoAccountKey(),
             ],
         ]])->save();
 
@@ -161,8 +204,15 @@ final class SbisDocumentWorkflow
         $side = $this->assertSbis($document, $actor);
         $sign = $this->meta($document)['sign'] ?? null;
 
-        if (!is_array($sign) || ($sign['side'] ?? null) !== $side) {
+        if (
+            !is_array($sign) || ($sign['side'] ?? null) !== $side
+            || empty($sign['attachments']) || empty($sign['documentId'])
+        ) {
             throw new ApiException(422, 'EDO_NOT_PREPARED', 'Документ не подготовлен к подписанию. Нажмите кнопку ещё раз.');
+        }
+
+        if (isset($sign['accountKey']) && $sign['accountKey'] !== $actor->edoAccountKey()) {
+            throw new ApiException(409, 'EDO_ACCOUNT_CHANGED', 'Кабинет СБИС изменён. Подготовьте документ заново.');
         }
 
         $missing = array_diff((array) $sign['attachments'], array_keys(array_filter($signatures)));
@@ -170,23 +220,66 @@ final class SbisDocumentWorkflow
             throw new ApiException(422, 'EDO_SIGNATURE_MISSING', 'Подписаны не все вложения документа.');
         }
 
+        if (array_diff(array_keys($signatures), (array) $sign['attachments']) !== []) {
+            throw new ApiException(422, 'EDO_UNEXPECTED_SIGNATURE', 'Передана подпись неизвестного вложения.');
+        }
+
+        $client = $this->clients->make($actor);
+        $read = SbisSigningResponse::document($client->readDocument((string) $sign['documentId']));
+        if ($this->completed($document, $read, $side)) {
+            $meta = $this->meta($document);
+            unset($meta['sign']);
+            $document->forceFill(['meta' => $meta])->save();
+
+            return $document;
+        }
+        $revisionId = (string) ($sign['revisionId'] ?? '');
+        $currentRevision = SbisSigningResponse::revision($read);
+        if ($revisionId !== $currentRevision && ($revisionId !== '' || $currentRevision !== '')) {
+            throw new ApiException(409, 'EDO_REVISION_CHANGED', 'Редакция документа в СБИС изменилась. Подготовьте подпись заново.');
+        }
+
         $stage = array_filter([
             'Идентификатор' => (string) ($sign['stageId'] ?? '') ?: null,
             'Название'      => (string) ($sign['stageName'] ?? '') ?: null,
-            'Действие'      => [['Название' => (string) $sign['action']]],
+            'Действие'      => [array_filter([
+                'Название' => (string) $sign['action'],
+                'Сертификат' => !empty($sign['certificate']) ? ['Отпечаток' => $sign['certificate']] : null,
+            ], static fn ($value) => $value !== null)],
             'Вложение'      => array_map(
                 fn (string $id): array => ['Идентификатор' => $id, 'Подпись' => [['Файл' => ['ДвоичныеДанные' => $signatures[$id]]]]],
                 array_values((array) $sign['attachments']),
             ),
         ], fn ($value) => $value !== null);
 
-        $result = $this->clients->make($actor)->request('СБИС.ВыполнитьДействие', [
-            'Документ' => ['Идентификатор' => (string) $sign['documentId'], 'Этап' => $stage],
+        $address = SbisSigningResponse::address((string) $sign['documentId'], $revisionId);
+        // Явная загрузка откреплённых подписей по документированной схеме.
+        $client->request('СБИС.ЗаписатьВложение', [
+            'Документ' => [...$address, 'Вложение' => $stage['Вложение'],
+                'Этап' => array_diff_key($stage, ['Вложение' => true, 'Действие' => true])],
         ]);
+        $stage['Вложение'] = array_map(
+            static fn (string $id): array => ['Идентификатор' => $id],
+            array_values((array) $sign['attachments']),
+        );
+        $result = SbisSigningResponse::document($client->request('СБИС.ВыполнитьДействие', [
+            'Документ' => [...$address, 'Этап' => $stage],
+        ]));
 
         $state = is_array($result['Состояние'] ?? null) ? $result['Состояние'] : [];
-        $status = self::statusFromState((string) ($state['Название'] ?? ''), $side)
-            ?? ($side === self::SENDER ? EdoDocumentStatus::Sended : EdoDocumentStatus::Signed);
+        $status = self::statusFromState((string) ($state['Название'] ?? ''), $side);
+        if ($status === null || in_array($status, [EdoDocumentStatus::Draft, EdoDocumentStatus::ToSign], true)) {
+            $result = SbisSigningResponse::document($client->readDocument((string) $sign['documentId']));
+            $state = is_array($result['Состояние'] ?? null) ? $result['Состояние'] : [];
+            $status = self::statusFromState((string) ($state['Название'] ?? ''), $side);
+        }
+        $confirmed = $side === self::SENDER
+            ? [EdoDocumentStatus::Sended, EdoDocumentStatus::Delivered, EdoDocumentStatus::Received,
+                EdoDocumentStatus::Signed, EdoDocumentStatus::Accepted]
+            : [EdoDocumentStatus::Signed, EdoDocumentStatus::Accepted];
+        if (!in_array($status, $confirmed, true)) {
+            throw new ApiException(422, 'EDO_ACTION_NOT_CONFIRMED', 'СБИС пока не подтвердил выполнение действия. Обновите статус документа.');
+        }
 
         $meta = $this->meta($document);
         unset($meta['sign']);
@@ -292,6 +385,10 @@ final class SbisDocumentWorkflow
             str_contains($text, 'отклон') || str_contains($text, 'отказ') => EdoDocumentStatus::Rejected,
             str_contains($text, 'уточнен') => EdoDocumentStatus::ClarificationRequested,
             str_contains($text, 'ошибк') => null,
+            str_contains($text, 'черновик') || str_contains($text, 'подготов')
+                || (bool) preg_match('/(готов.*к отправ|ожида.*отправк|на отправке)/u', $text) => EdoDocumentStatus::Draft,
+            $side === self::SENDER && (bool) preg_match('/(на подпис|требует подпис|подпис.*отправител)/u', $text)
+                && !preg_match('/контрагент|получател/u', $text) => EdoDocumentStatus::ToSign,
             str_contains($text, 'ожида') || str_contains($text, 'требует') || str_contains($text, 'на подпис') || str_contains($text, 'на утвержд') => $side === self::RECEIVER
                 ? EdoDocumentStatus::Received
                 : EdoDocumentStatus::Delivered,
@@ -300,7 +397,6 @@ final class SbisDocumentWorkflow
             str_contains($text, 'получен') || str_contains($text, 'прочитан') => EdoDocumentStatus::Received,
             str_contains($text, 'доставлен') => EdoDocumentStatus::Delivered,
             str_contains($text, 'отправ') => EdoDocumentStatus::Sended,
-            str_contains($text, 'черновик') || str_contains($text, 'подготов') => EdoDocumentStatus::Draft,
             default => null,
         };
     }
@@ -324,33 +420,110 @@ final class SbisDocumentWorkflow
     }
 
     /**
-     * Этап получателя из СБИС.ПрочитатьДокумент: первый этап с действием
-     * утверждения/подписания.
+     * Доступный этап своей стороны из СБИС.ПрочитатьДокумент.
+     * Несколько подходящих этапов — конфликт, а не произвольный первый.
      *
      * @param array<string, mixed> $read
      *
      * @return array<string, mixed>
      */
-    private function receiverStage(array $read): array
+    private function signingStage(array $read, string $side): array
     {
+        $matches = [];
         foreach ($this->list($read['Этап'] ?? []) as $stage) {
-            $actions = array_values(array_filter(
-                array_map(fn ($a) => (string) ($a['Название'] ?? ''), $this->list($stage['Действие'] ?? [])),
-                fn (string $name) => $name !== '' && !preg_match('/отклон|отказ|аннулир|уточн/iu', $name),
-            ));
-            if ($actions === []) {
-                continue;
+            foreach ($this->list($stage['Действие'] ?? []) as $action) {
+                $name = trim((string) ($action['Название'] ?? ''));
+                $allowed = $side === self::SENDER
+                    ? in_array(mb_strtolower($name), ['отправить', 'подписать и отправить'], true)
+                    : (bool) preg_match('/^(утвердить|подписать|принять)$/iu', $name);
+                if (!$allowed) {
+                    continue;
+                }
+                if (($action['ТребуетПодписания'] ?? '') === 'Нет') {
+                    throw new ApiException(422, 'EDO_NO_SIGNATURE_REQUIRED', 'Доступное действие в СБИС не требует подписи.');
+                }
+                $matches[] = array_filter([
+                    'Идентификатор' => (string) ($stage['Идентификатор'] ?? '') ?: null,
+                    'Название' => (string) ($stage['Название'] ?? '') ?: null,
+                    'Действие' => [['Название' => $name]],
+                ], static fn ($value) => $value !== null);
             }
-            $preferred = array_values(array_filter($actions, fn (string $name) => (bool) preg_match('/утверд|подпис|приня/iu', $name)));
-
-            return array_filter([
-                'Идентификатор' => (string) ($stage['Идентификатор'] ?? '') ?: null,
-                'Название'      => (string) ($stage['Название'] ?? '') ?: null,
-                'Действие'      => [['Название' => $preferred[0] ?? $actions[0]]],
-            ], fn ($value) => $value !== null);
         }
 
-        throw new ApiException(422, 'EDO_NO_ACTION', 'В СБИС по документу нет этапа, ожидающего подписи получателя.');
+        if (count($matches) === 1) {
+            return $matches[0];
+        }
+        if (count($matches) > 1) {
+            throw new ApiException(422, 'EDO_AMBIGUOUS_STAGE', 'В СБИС несколько этапов для подписи. Уточните этап в СБИС.');
+        }
+        $state = (string) ($read['Состояние']['Название'] ?? '');
+        if ($side === self::SENDER && empty($read['Этап']) && self::statusFromState($state, $side) === EdoDocumentStatus::Draft) {
+            return ['Название' => 'Отправка', 'Действие' => [['Название' => 'Отправить']]];
+        }
+
+        throw new ApiException(422, 'EDO_NO_ACTION', 'В СБИС нет доступного этапа отправки/подписания для вашей стороны.');
+    }
+
+    private function completed(EdoDocument $document, array $read, string $side): bool
+    {
+        $state = is_array($read['Состояние'] ?? null) ? $read['Состояние'] : [];
+        $status = self::statusFromState((string) ($state['Название'] ?? ''), $side);
+        if ($status === null) {
+            return false;
+        }
+        $this->applyStatus($document, $status);
+        $meta = $this->meta($document);
+        $meta['sbis_state'] = self::stateMeta($state);
+        $document->forceFill(['meta' => $meta, 'last_synced_at' => now()])->save();
+        if ($document->isFinalized()) {
+            throw new ApiException(422, 'EDO_DOCUMENT_CLOSED', 'Документ в СБИС отклонён, отозван или аннулирован.');
+        }
+
+        $done = [EdoDocumentStatus::Signed, EdoDocumentStatus::Accepted];
+        if ($side === self::SENDER) {
+            $done = [...$done, EdoDocumentStatus::Sended, EdoDocumentStatus::Delivered, EdoDocumentStatus::Received];
+        }
+
+        return in_array($status, $done, true);
+    }
+
+    private function hasSigningFiles(array $rows): bool
+    {
+        if ($rows === []) {
+            return false;
+        }
+        foreach ($rows as $row) {
+            if (isset($row['ТребуемоеДействие']) && $row['ТребуемоеДействие'] !== 'Подписать') {
+                continue;
+            }
+            if (empty($row['Файл']['ДвоичныеДанные']) && empty($row['Файл']['Ссылка'])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function signingFiles(array $rows, SbisClient $client): array
+    {
+        $files = [];
+        foreach ($rows as $id => $row) {
+            if (isset($row['ТребуемоеДействие']) && $row['ТребуемоеДействие'] !== 'Подписать') {
+                continue;
+            }
+            $file = is_array($row['Файл'] ?? null) ? $row['Файл'] : [];
+            $content = (string) ($file['ДвоичныеДанные'] ?? '');
+            if ($content === '' && !empty($file['Ссылка'])) {
+                $content = $client->downloadBase64((string) $file['Ссылка']);
+            }
+            $decoded = base64_decode($content, true);
+            if ($decoded === false || $decoded === '') {
+                throw new ApiException(422, 'EDO_ATTACHMENT_CONTENT_MISSING', 'СБИС не вернул содержимое всех вложений для подписи.');
+            }
+            $files[] = ['id' => (string) $id, 'name' => (string) ($file['Имя'] ?? $row['Название'] ?? $id), 'content' => $content];
+        }
+
+        return $files;
     }
 
     private function assertSbis(EdoDocument $document, Organization $actor): string
@@ -440,11 +613,5 @@ final class SbisDocumentWorkflow
         }
 
         return array_is_list($value) ? array_values(array_filter($value, 'is_array')) : [$value];
-    }
-
-    /** @return array<string, mixed>|null */
-    private function first(mixed $value): ?array
-    {
-        return $this->list($value)[0] ?? null;
     }
 }

@@ -85,11 +85,21 @@ final class EdoDocumentController
      */
     public function sbisPrepare(Request $request, string $uuid, SbisDocumentWorkflow $workflow): JsonResponse
     {
+        $validated = $request->validate([
+            'certificate_thumbprint' => ['nullable', 'string', 'regex:/\A(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\z/'],
+        ]);
         $user = $request->user();
         $document = EdoDocument::resolveForUser($user, $uuid);
         $organization = Organization::query()->findOrFail($user->organization_id);
 
-        $prepared = $workflow->prepare($document, $organization);
+        $prepared = $workflow->prepare($document, $organization, $validated['certificate_thumbprint'] ?? null);
+
+        if ($prepared['alreadyCompleted'] ?? false) {
+            $document->refresh()->load(['organization', 'counterparty', 'payloadAttachment']);
+            EdoDocumentResource::preloadRequests(collect([$document]));
+
+            return response()->json(['alreadyCompleted' => true, 'document' => new EdoDocumentResource($document)]);
+        }
 
         if (SbisDocumentWorkflow::signingStubbed()) {
             // Отладка ЭДО: запрос до СБИС дошёл, подпись и отправку не выполняем.
@@ -112,7 +122,7 @@ final class EdoDocumentController
     {
         $data = $request->validate([
             'signatures'             => ['required', 'array', 'min:1'],
-            'signatures.*.id'        => ['required', 'string', 'max:100'],
+            'signatures.*.id'        => ['required', 'string', 'max:100', 'distinct'],
             'signatures.*.signature' => ['required', 'string'],
         ]);
 

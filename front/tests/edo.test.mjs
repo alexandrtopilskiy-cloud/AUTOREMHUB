@@ -66,6 +66,41 @@ test("EDO registry follows the selected organization account", async (context) =
             await vm.refresh();
             assert.equal(calls, 1);
         });
+
+        const { default: modal } = await server.ssrLoadModule("/src/components/edo/EdoSignModal.vue");
+        await context.test("signing passes selected certificate and skips duplicate completed actions", async () => {
+            let request = null;
+            const completed = { id: "doc", status: "sended" };
+            marketplaceApi.prepareSbisSigning = async (...args) => {
+                request = args;
+                return { alreadyCompleted: true, document: completed };
+            };
+            const events = [];
+            const vm = {
+                ...modal.data(), ...modal.methods,
+                document: { id: "doc" },
+                selected: { thumbprint: "A".repeat(40) },
+                $emit: (...event) => events.push(event),
+            };
+            await vm.sign();
+            assert.deepEqual(request, ["doc", "A".repeat(40)]);
+            assert.deepEqual(events, [["signed", completed]]);
+            assert.equal(vm.busy, false);
+            assert.equal(vm.error, "");
+        });
+
+        await context.test("already completed stub check updates document instead of reporting unsigned stub", async () => {
+            const completed = { id: "doc", status: "sended" };
+            marketplaceApi.prepareSbisSigning = async () => ({ alreadyCompleted: true, document: completed });
+            const events = [];
+            const vm = {
+                ...modal.data(), ...modal.methods,
+                document: { id: "doc" }, $emit: (...event) => events.push(event),
+            };
+            await vm.runCheck();
+            assert.deepEqual(events, [["signed", completed]]);
+            assert.equal(vm.busy, false);
+        });
     } finally {
         await server.close();
     }
