@@ -11,6 +11,8 @@ use App\Enums\Edo\EdoAcceptanceResultCode;
 use App\Enums\Edo\EdoDocumentFunction;
 use App\Enums\Edo\EdoDocumentStatus;
 use App\Enums\Edo\EdoDocumentType;
+use App\Enums\Edo\EdoProvider;
+use App\Enums\Edo\UpdFunction;
 use App\Exceptions\ApiException;
 use App\Models\Attachment;
 use App\Models\EdoDocument;
@@ -33,6 +35,8 @@ use App\DTO\EdoUcdRow;
 use App\DTO\EdoUcdPayload;
 use App\DTO\EdoUcdStructuredRequest;
 use App\Services\MediaService;
+use App\Services\Edo\Builders\Closing\ClosingRows;
+use App\Services\Edo\Xml\Upd503Builder;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -43,6 +47,8 @@ final class EdoService
     public function __construct(
         private readonly EdoManager $manager,
         private readonly MediaService $media,
+        private readonly EdoDispatcher $dispatcher,
+        private readonly Upd503Builder $xmlBuilder,
     ) {
     }
 
@@ -270,11 +276,24 @@ final class EdoService
         ?EdoSignerDto $signer = null,
         ?Organization $sellerOrganization = null,   // ← добавили
     ): EdoPreparedDocument {
-        $provider = $this->manager->provider();
         $payload ??= $this->buildInvoicePayloadForStationToManager($request);
         $sellerOrganization ??= $this->resolveDefaultSellerOrganization($request, $type);
 
         $signer ??= $this->resolveSignerForSeller($sellerOrganization, $type);
+
+        if ($this->dispatcher->providerFor($sellerOrganization) === EdoProvider::Sbis) {
+            return $this->prepareSbisStructuredDocument(
+                $request,
+                $type,
+                $counterparty,
+                $initiatorUserId,
+                $payload,
+                $signer,
+                $sellerOrganization,
+            );
+        }
+
+        $provider = $this->manager->provider();
 
         $structuredRequest = new EdoStructuredRequest(
             type:            $type,
@@ -322,6 +341,75 @@ final class EdoService
             payloadFilename: $dto->content->filename,
             signatureHint:   'detached_cms',
         );
+    }
+
+    /** СБИС принимает наш XML; ИдУчастников он дозаполнит до подписи. */
+    private function prepareSbisStructuredDocument(
+        RepairRequest $request,
+        EdoDocumentType $type,
+        Organization $counterparty,
+        int $initiatorUserId,
+        EdoInvoicePayload $payload,
+        EdoSignerDto $signer,
+        Organization $seller,
+    ): EdoPreparedDocument {
+        if (!$this->dispatcher->isConnected($seller) && !config('edo.mock', true)) {
+            throw new ApiException(422, 'EDO_NOT_CONNECTED', 'Подключите СБИС: укажите логин и пароль организации.');
+        }
+
+        $provider = $this->dispatcher->forOrganization($seller);
+        $number = $this->generateNumber($request, $type);
+        $date = new \DateTimeImmutable();
+        $xml = $this->xmlBuilder->build(
+            $payload,
+            $type === EdoDocumentType::UpdSf ? UpdFunction::Sf : UpdFunction::SfDop,
+            $number,
+            $date,
+            $signer,
+        );
+        $file = EdoFile::fromBinary($this->xmlBuilder->getLastGeneratedIdFile() . '.xml', 'application/xml', $xml);
+        $dto = $provider->createStructuredDocument(new EdoStructuredRequest(
+            type: $type,
+            number: $number,
+            date: $date,
+            sender: ClosingRows::organization($seller),
+            receiver: ClosingRows::organization($counterparty),
+            items: [],
+            totalSum: $this->num(array_sum(array_map(
+                static fn (EdoInvoiceRow $row): float => (float) $row->totalSum,
+                $payload->rows,
+            ))),
+            vatSum: $this->num(array_sum(array_map(
+                static fn (EdoInvoiceRow $row): float => (float) $row->vatSum,
+                $payload->rows,
+            ))),
+            vatIncluded: true,
+            meta: ['xml_content' => $xml, 'file_name' => $file->filename],
+        ));
+        $attachment = $this->persistPayloadAsAttachment($file, $request, $initiatorUserId);
+        $document = EdoDocument::query()->create([
+            'tenant_id' => $request->tenant_id,
+            'organization_id' => $seller->id,
+            'counterparty_id' => $counterparty->id,
+            'document_type' => $type,
+            'status' => EdoDocumentStatus::Draft,
+            'provider' => EdoProvider::Sbis,
+            'external_id' => $dto->externalId,
+            'external_uuid' => $dto->externalUuid,
+            'number' => $number,
+            'document_date' => $date->format('Y-m-d'),
+            'payload_attachment_id' => $attachment->id,
+            'source_type' => RepairRequest::class,
+            'source_id' => $request->id,
+            'meta' => [
+                'items_snapshot' => $this->buildItemsSnapshot($payload),
+                'mock' => (bool) config('edo.mock', true),
+                'url' => $dto->raw['url'] ?? null,
+                'state' => 'written',
+            ],
+        ]);
+
+        return new EdoPreparedDocument($document->uuid, $file->content, $file->filename, 'sbis_prepare');
     }
 
     /**

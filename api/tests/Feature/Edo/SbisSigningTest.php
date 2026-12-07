@@ -28,7 +28,7 @@ final class SbisSigningTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['edo.signing' => 'cryptopro']);
+        config(['edo.signing' => 'cryptopro', 'edo.default' => 'sbis', 'edo.mock' => false]);
     }
 
     public function test_stub_mode_checks_request_in_sbis_without_signing(): void
@@ -221,6 +221,7 @@ final class SbisSigningTest extends TestCase
 
     public function test_paper_copy_works_without_sbis(): void
     {
+        config(['edo.mock' => true]);
         [$sender, $receiver, , $receiverUser] = $this->participants();
         $document = $this->document($sender, $receiver, [], EdoDocumentStatus::Sended);
         Http::fake();

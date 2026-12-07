@@ -47,8 +47,11 @@ ln -sfn "$DIR" "$BASE/current.new"
 mv -Tf "$BASE/current.new" "$BASE/current"
 sudo -n systemctl reload "$FPM"
 
-echo "==> Перезапуск воркеров очереди (supervisor поднимет их на новом релизе)"
-"${ARTISAN[@]}" queue:restart || echo "::warning::queue:restart не выполнен"
+echo "==> Перезапуск воркеров очередей (включая edo) после переключения релиза"
+"${ARTISAN[@]}" queue:restart
+
+echo "==> Проверка: очередь edo обрабатывается воркером нового релиза"
+"${ARTISAN[@]}" edo:queue-check --queue=edo --timeout=90 --revision="$(cat "$DIR/REVISION")"
 
 echo "==> Удаление старых релизов (оставляем $KEEP)"
 ls -1dt "$BASE"/releases/*/ | tail -n +$((KEEP + 1)) | xargs -r rm -rf

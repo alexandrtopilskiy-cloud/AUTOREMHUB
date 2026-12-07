@@ -9,6 +9,7 @@ use App\Enums\Edo\EdoProvider;
 use App\Exceptions\ApiException;
 use App\Models\EdoDocument;
 use App\Models\Organization;
+use App\Services\Edo\EdoDispatcher;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -40,7 +41,8 @@ final class SbisDocumentWorkflow
 
     public function __construct(
         private readonly SbisClientFactory $clients,
-    ) {}
+    ) {
+    }
 
     /** Подписание отключено заглушкой (EDO_SIGNING=stub). */
     public static function signingStubbed(): bool
@@ -220,7 +222,11 @@ final class SbisDocumentWorkflow
         }
 
         $document = EdoDocument::query()
+            ->where('tenant_id', $organization->tenant_id)
             ->where('provider', EdoProvider::Sbis->value)
+            ->where(fn ($query) => $query
+                ->where('organization_id', $organization->id)
+                ->orWhere('counterparty_id', $organization->id))
             ->where(fn ($q) => $q
                 ->where('external_id', $externalId)
                 ->orWhereRaw("meta->>'receiver_external_id' = ?", [$externalId]))
@@ -230,6 +236,7 @@ final class SbisDocumentWorkflow
         if ($document === null && $incoming && ($sbisDocument['Номер'] ?? '') !== '') {
             // Получатель видит документ под своим идентификатором — находим по номеру.
             $document = EdoDocument::query()
+                ->where('tenant_id', $organization->tenant_id)
                 ->where('provider', EdoProvider::Sbis->value)
                 ->where('counterparty_id', $organization->id)
                 ->where('number', (string) $sbisDocument['Номер'])
@@ -242,13 +249,14 @@ final class SbisDocumentWorkflow
             return null;
         }
 
-        $side = self::side($document, $organization->id) ?? ($incoming ? self::RECEIVER : self::SENDER);
+        $side = self::side($document, $organization->id);
         $state = is_array($sbisDocument['Состояние'] ?? null) ? $sbisDocument['Состояние'] : [];
         $meta = $this->meta($document);
 
         if ($side === self::RECEIVER && $externalId !== $document->external_id) {
             $meta['receiver_external_id'] = $externalId;
         }
+        $meta[$side === self::RECEIVER ? 'receiver_account_key' : 'sender_account_key'] = $organization->edoAccountKey();
         $link = $sbisDocument['СсылкаДляНашаОрганизация'] ?? null;
         if (is_string($link) && $link !== '') {
             $meta[$side === self::RECEIVER ? 'receiver_url' : 'url'] = $link;
@@ -356,7 +364,8 @@ final class SbisDocumentWorkflow
             throw new ApiException(403, 'FORBIDDEN', 'Документ не относится к вашей организации.');
         }
 
-        if ((string) ($actor->edo_client_id ?? '') === '') {
+        $dispatcher = app(EdoDispatcher::class);
+        if ($dispatcher->providerFor($actor) !== EdoProvider::Sbis || !$dispatcher->isConnected($actor)) {
             throw new ApiException(422, 'EDO_NOT_CONNECTED', 'Подключите СБИС: «Документы ЭДО» → ⚙️ (логин и пароль).');
         }
 

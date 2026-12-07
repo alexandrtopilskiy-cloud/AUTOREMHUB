@@ -8,10 +8,12 @@ use App\Enums\Edo\EdoDocumentStatus;
 use App\Enums\Edo\EdoDocumentType;
 use App\Enums\Edo\EdoProvider as EdoProviderEnum;
 use Carbon\CarbonImmutable;
+use App\Services\Edo\EdoDispatcher;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Illuminate\Support\Facades\DB;
 
 /**
  * @property EdoDocumentType   $document_type
@@ -42,6 +44,46 @@ final class EdoDocument extends Entity
     use HasFactory;
 
     protected $guarded = ['id'];
+
+    protected static function booted(): void
+    {
+        parent::booted();
+
+        static::saving(function (self $document): void {
+            if ($document->exists && !$document->isDirty(['provider', 'external_id'])) {
+                return;
+            }
+
+            $meta = is_array($document->meta) ? $document->meta : [];
+            $sides = ['organization_id' => 'sender_account_key', 'counterparty_id' => 'receiver_account_key'];
+            foreach ($sides as $column => $key) {
+                $organization = Organization::query()->find($document->{$column});
+                if ($organization?->edo_provider === $document->provider && $organization->edoAccountKey() !== null) {
+                    $meta[$key] = $organization->edoAccountKey();
+                }
+            }
+            $document->meta = $meta;
+        });
+    }
+
+    /** Привязывает старые записи к прежнему кабинету до смены подключения. */
+    public static function rememberAccountFor(Organization $organization): void
+    {
+        $account = $organization->edoAccountKey();
+        if ($account === null) {
+            return;
+        }
+
+        $sides = ['organization_id' => 'sender_account_key', 'counterparty_id' => 'receiver_account_key'];
+        foreach ($sides as $column => $key) {
+            self::query()->where('tenant_id', $organization->tenant_id)
+                ->where('provider', $organization->edo_provider->value)
+                ->where($column, $organization->id)
+                ->whereNull('meta->' . $key)
+                ->update(['meta' => DB::raw("(CASE WHEN jsonb_typeof(meta) = 'object' THEN meta ELSE '{}'::jsonb END)"
+                    . " || jsonb_build_object('{$key}', '{$account}')")]);
+        }
+    }
 
     /**
      * @return array<string, string>
@@ -106,6 +148,17 @@ final class EdoDocument extends Entity
     public static function forTenant(Tenant|int $tenant): Builder
     {
         return self::query()->where('tenant_id', $tenant instanceof Tenant ? $tenant->id : $tenant);
+    }
+
+    /** Внешний идентификатор можно повторно использовать только в его кабинете. */
+    public function scopeForSenderAccount(Builder $query, Organization $sender, EdoProviderEnum $provider): Builder
+    {
+        return $query->where('tenant_id', $sender->tenant_id)
+            ->where('organization_id', $sender->id)
+            ->where('provider', $provider->value)
+            ->where(fn (Builder $account) => $account
+                ->whereNull('meta->sender_account_key')
+                ->orWhere('meta->sender_account_key', $sender->edoAccountKey()));
     }
 
     public static function pending(): Builder
@@ -203,9 +256,41 @@ final class EdoDocument extends Entity
 
     public static function resolveForUser(User $user, string $uuid): self
     {
-        return self::query()
-        ->where('uuid', $uuid)
-            ->where('tenant_id', $user->tenantId())
+        return self::visibleTo($user)
+            ->where('uuid', $uuid)
             ->firstOrFail();
+    }
+
+    /** Доступ одинаков для реестра, PDF, синхронизации и действий по UUID. */
+    public static function visibleTo(User $user): Builder
+    {
+        $organization = $user->organization;
+        $dispatcher = app(EdoDispatcher::class);
+        $query = self::query()->where('tenant_id', $user->tenantId());
+
+        if ($organization === null || !$dispatcher->isConnected($organization)) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query
+            ->where('provider', $dispatcher->providerFor($organization)->value)
+            ->where(function (Builder $query) use ($organization): void {
+                $query->where('organization_id', $organization->id)
+                    ->where(fn (Builder $account) => $account
+                        ->whereNull('meta->sender_account_key')
+                        ->orWhere('meta->sender_account_key', $organization->edoAccountKey()))
+                    ->orWhere(function (Builder $incoming) use ($organization): void {
+                        $incoming->where('counterparty_id', $organization->id)
+                            ->where(fn (Builder $account) => $account
+                                ->whereNull('meta->receiver_account_key')
+                                ->orWhere('meta->receiver_account_key', $organization->edoAccountKey()))
+                            ->whereNotIn('status', [
+                                EdoDocumentStatus::Draft->value,
+                                EdoDocumentStatus::ToSign->value,
+                                EdoDocumentStatus::Prepared->value,
+                                EdoDocumentStatus::WaitingForSend->value,
+                            ]);
+                    });
+            });
     }
 }

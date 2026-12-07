@@ -45,6 +45,9 @@ jobs:
         working-directory: api
     steps:
       - uses: actions/checkout@v4
+      - name: Проверка скрипта деплоя и обязательного перезапуска очереди
+        working-directory: .
+        run: python3 -m unittest discover -s deploy/tests
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.4"

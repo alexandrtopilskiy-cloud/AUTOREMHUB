@@ -21,7 +21,8 @@ final class SbisChangesPuller
     public function __construct(
         private readonly SbisClientFactory $clients,
         private readonly SbisDocumentWorkflow $workflow,
-    ) {}
+    ) {
+    }
 
     /**
      * @return array{documents: int, matched: int}
@@ -74,7 +75,7 @@ final class SbisChangesPuller
 
     public static function cursorKey(Organization $organization): string
     {
-        return "edo:sbis:changes:{$organization->id}";
+        return "edo:sbis:changes:{$organization->id}:{$organization->edoAccountKey()}";
     }
 
     /**

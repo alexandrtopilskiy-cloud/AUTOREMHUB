@@ -1529,7 +1529,7 @@ export const marketplaceApi = {
         return http.request(uri, data);
     },
 
-    /** Подключение организации пользователя к ЭДО: оператор, логин, ИдУчастника. */
+    /** Подключение организации пользователя к выбранному оператору ЭДО. */
     async getEdoSettings() {
         const response = await http.request("/edo/settings");
 
@@ -1538,12 +1538,12 @@ export const marketplaceApi = {
 
     /**
      * Привязка организации к СБИС.
-     * @param {{login: string, password: string, ediCode: string}} credentials
+     * @param {{login: string, password: string}} credentials
      */
-    async connectSbisOrganization({ login, password, ediCode }) {
+    async connectSbisOrganization({ login, password }) {
         return http.request("/edo/connect", {
             method: "POST",
-            body: { login, password, edi_code: ediCode },
+            body: { login, password },
         });
     },
 

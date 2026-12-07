@@ -68,7 +68,11 @@ final class EdoDispatcherTest extends TestCase
             'correspondent_account' => '30101810400000000225',
             'tax_regime' => 'osn', 'vat_rate' => 20.00,
         ]);
-        $organization->forceFill(['edo_provider' => $provider, 'edo_client_id' => $clientId])->save();
+        $organization->forceFill([
+            'edo_provider' => $provider,
+            'edo_client_id' => $clientId,
+            'edo_refresh_token' => 'test-password',
+        ])->save();
 
         return $organization;
     }

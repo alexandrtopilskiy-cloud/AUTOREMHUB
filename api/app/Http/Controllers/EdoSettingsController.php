@@ -6,12 +6,14 @@ namespace App\Http\Controllers;
 
 use App\Enums\Edo\EdoProvider;
 use App\Models\Organization;
+use App\Models\EdoDocument;
 use App\Services\Edo\Drivers\EdoRu\EdoRuClient;
 use App\Services\Edo\Drivers\Sbis\SbisClientFactory;
 use App\Services\Edo\EdoActService;
 use App\Services\Edo\EdoDispatcher;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 final class EdoSettingsController
 {
@@ -19,7 +21,8 @@ final class EdoSettingsController
         private readonly EdoRuClient $client,
         private readonly EdoActService $actService,
         private readonly EdoDispatcher $dispatcher,
-    ) {}
+    ) {
+    }
 
     public function auth(): JsonResponse
     {
@@ -54,29 +57,29 @@ final class EdoSettingsController
     {
         /** @var Organization|null $org */
         $org = $request->user()->organization;
-        $provider = (string) config('edo.default', EdoProvider::None->value);
 
-        return response()->json(['settings' => [
-            'provider'      => $provider,
-            'providerLabel' => EdoProvider::tryFrom($provider)?->label() ?? $provider,
-            'mock'          => (bool) config('edo.mock', true),
-            'organization'  => $org?->name,
-            'connected'     => $org !== null && $org->edo_provider?->value === $provider && (string) $org->edo_client_id !== '',
-            'login'         => $org?->edo_client_id,
-            'ediCode'       => $org?->edo_edi_code,
-            'connectedAt'   => $org?->edo_registered_at?->toISOString(),
-        ]]);
+        return response()->json(['settings' => $this->dispatcher->connectionInfo($org)]);
     }
 
     /**
      * Привязка организации к оператору ЭДО (EDO_PROVIDER): СБИС — логин,
-     * пароль и идентификатор участника ЭДО; Диадок — BoxId и refresh token.
+     * пароль (ИдУчастника необязателен); Диадок — BoxId и refresh token.
      * POST /api/edo/connect
      */
     public function connect(Request $request): JsonResponse
     {
-        if (config('edo.default') === EdoProvider::Sbis->value) {
+        $org = $request->user()->organization;
+        if ($org === null) {
+            return response()->json(['error' => 'У пользователя нет организации'], 400);
+        }
+
+        $provider = $this->dispatcher->providerFor($org);
+        if ($provider === EdoProvider::Sbis) {
             return $this->connectSbis($request);
+        }
+
+        if ($provider !== EdoProvider::Diadoc) {
+            return response()->json(['error' => 'Выбранный оператор не поддерживает подключение через эту форму'], 422);
         }
 
         $validated = $request->validate([
@@ -84,13 +87,8 @@ final class EdoSettingsController
             'client_id'     => 'required|string', // BoxId
         ]);
 
-        $org = $request->user()->organization;
-
-        if (!$org) {
-            return response()->json(['error' => 'У пользователя нет организации'], 400);
-        }
-
         try {
+            EdoDocument::rememberAccountFor($org);
             // Принудительно ставим провайдера (если еще не стоит)
             $org->update(['edo_provider' => 'diadoc']);
 
@@ -123,6 +121,11 @@ final class EdoSettingsController
             'edi_code' => ['nullable', 'string', 'max:100'],
         ]);
 
+        $validated['login'] = trim($validated['login']);
+        if ($validated['login'] === '') {
+            throw ValidationException::withMessages(['login' => ['Укажите логин СБИС']]);
+        }
+
         /** @var Organization|null $org */
         $org = $request->user()->organization;
         if ($org === null) {
@@ -130,16 +133,25 @@ final class EdoSettingsController
         }
 
         $password = (string) ($validated['password'] ?? '');
-        if ($password === '' && ((string) $org->edo_client_id !== $validated['login'] || (string) $org->edo_refresh_token === '')) {
+        if (
+            $password === '' && ($org->edo_provider !== EdoProvider::Sbis
+            || (string) $org->edo_client_id !== trim($validated['login'])
+            || (string) $org->edo_refresh_token === '')
+        ) {
             return response()->json(['error' => 'Укажите пароль СБИС'], 422);
         }
 
-        $previous = $org->only(['edo_provider', 'edo_client_id', 'edo_refresh_token', 'edo_edi_code', 'edo_token', 'edo_token_expires_at']);
+        $previous = $org->only([
+            'edo_provider', 'edo_client_id', 'edo_refresh_token',
+            'edo_edi_code', 'edo_token', 'edo_token_expires_at',
+        ]);
+        EdoDocument::rememberAccountFor($org);
         $org->forceFill([
             'edo_provider'         => EdoProvider::Sbis,
             'edo_client_id'        => trim($validated['login']),
             'edo_refresh_token'    => $password !== '' ? $password : $org->edo_refresh_token,
-            'edo_edi_code'         => trim((string) ($validated['edi_code'] ?? '')) ?: $org->edo_edi_code,
+            'edo_edi_code'         => trim((string) ($validated['edi_code'] ?? ''))
+                ?: ($org->edo_provider === EdoProvider::Sbis ? $org->edo_edi_code : null),
             'edo_token'            => null,
             'edo_token_expires_at' => null,
         ]);

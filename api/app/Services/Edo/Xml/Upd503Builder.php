@@ -9,6 +9,7 @@ use App\DTO\EdoInvoiceRow;
 use App\DTO\EdoPartyInfo;
 use App\DTO\EdoSignerDto;
 use App\Enums\Edo\UpdFunction;
+use App\Enums\Edo\EdoProvider;
 use App\Exceptions\EdoException;
 use DateTimeImmutable;
 use DOMDocument;
@@ -72,12 +73,15 @@ final class Upd503Builder
 
     private function generateFileId(EdoInvoicePayload $payload, UpdFunction $function, DateTimeImmutable $date): string
     {
-        $senderEdi = $payload->seller->ediCode;
-        $receiverEdi = $payload->buyer->ediCode;
+        $senderEdi = trim((string) $payload->seller->ediCode);
+        $receiverEdi = trim((string) $payload->buyer->ediCode);
 
-        if (empty($senderEdi) || empty($receiverEdi)) {
+        if (($senderEdi === '' || $receiverEdi === '') && config('edo.default') !== EdoProvider::Sbis->value) {
             throw new \RuntimeException('Не заполнен edo_edi_code у отправителя или получателя');
         }
+
+        // СБИС.ПодготовитьДействие заполняет ИдУчастников и окончательное
+        // имя файла до подписания. Не подменяем отсутствующий код ИНН/логином.
 
         // Для УПД используется префикс ON_NSCHFDOPPR
         $prefix = 'ON_NSCHFDOPPR';
@@ -227,7 +231,7 @@ final class Upd503Builder
 
             $fio = $dom->createElement('ФИО');
             $fio->setAttribute('Фамилия', $fioParts[0] ?? '');
-            $fio->setAttribute('Имя',     $fioParts[1] ?? '');
+            $fio->setAttribute('Имя', $fioParts[1] ?? '');
             if (isset($fioParts[2])) {
                 $fio->setAttribute('Отчество', $fioParts[2]);
             }
