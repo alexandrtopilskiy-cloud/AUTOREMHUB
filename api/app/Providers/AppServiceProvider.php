@@ -19,6 +19,11 @@ final class AppServiceProvider extends ServiceProvider
     private const LOGIN_PER_ACCOUNT_GLOBAL_PER_MINUTE = 20;
     private const API_PER_USER_PER_MINUTE = 240;
 
+    public function register(): void
+    {
+        $this->app->scoped(\App\Services\Edo\EdoDiagnostics::class);
+    }
+
     public function boot(): void
     {
         RateLimiter::for('login', function (Request $request): array {

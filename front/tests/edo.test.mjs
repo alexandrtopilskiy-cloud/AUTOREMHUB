@@ -13,6 +13,23 @@ test("EDO registry follows the selected organization account", async (context) =
     try {
         const { default: component } = await server.ssrLoadModule("/src/components/edo/EdoDocuments.vue");
         const { marketplaceApi } = await server.ssrLoadModule("/src/api/marketplace.js");
+        await context.test("prepare and execute share operation header; browser report sends only code and phase", async () => {
+            const { http } = await server.ssrLoadModule("/src/api/client.js");
+            const original = http.request;
+            const calls = [];
+            http.request = async (path, options) => { calls.push({ path, ...options }); return {}; };
+            try {
+                const operationId = "123e4567-e89b-42d3-a456-426614174000";
+                await marketplaceApi.prepareSbisSigning("doc", "A".repeat(40), operationId);
+                await marketplaceApi.executeSbisSigning("doc", [{ id: "file", signature: "SIG" }], operationId);
+                await marketplaceApi.reportSbisClientError("doc", "browser_sign", "0X80090016", operationId);
+                for (const call of calls) assert.equal(call.headers["X-EDO-Operation-ID"], operationId);
+                assert.deepEqual(calls[2].body, { phase: "browser_sign", code: "0X80090016" });
+            } finally {
+                http.request = original;
+            }
+        });
+
         const state = () => ({ ...component.data(), ...component.methods });
 
         await context.test("disconnected account hides rows and offers SBIS credentials", async () => {
@@ -83,7 +100,8 @@ test("EDO registry follows the selected organization account", async (context) =
                 $emit: (...event) => events.push(event),
             };
             await vm.sign();
-            assert.deepEqual(request, ["doc", "A".repeat(40)]);
+            assert.deepEqual(request.slice(0, 2), ["doc", "A".repeat(40)]);
+            assert.equal(request[2], vm.operationId);
             assert.deepEqual(events, [["signed", completed]]);
             assert.equal(vm.busy, false);
             assert.equal(vm.error, "");
@@ -116,6 +134,42 @@ test("EDO registry follows the selected organization account", async (context) =
             assert.match(html, /УКЭП подтверждена/);
             assert.match(html, /отдельное подписание в своём ЛК/);
             assert.match(html, /только после подтверждения подписи отправителя/);
+        });
+
+        await context.test("API failure retains diagnostic code for display", async () => {
+            marketplaceApi.prepareSbisSigning = async () => {
+                const error = new Error("Ошибка СБИС");
+                error.status = 422;
+                error.details = { error: { diagnosticId: "request-diagnostic" } };
+                throw error;
+            };
+            const vm = {
+                ...modal.data(), ...modal.methods, document: { id: "doc" },
+                selected: { thumbprint: "A".repeat(40) }, $emit: () => {},
+            };
+            await vm.sign();
+            assert.equal(vm.diagnosticId, "request-diagnostic");
+            assert.equal(vm.error, "Ошибка СБИС");
+        });
+
+        await context.test("browser error report excludes raw message and ignores stale response", async () => {
+            let args;
+            marketplaceApi.reportSbisClientError = async (...values) => {
+                args = values; return { diagnosticId: "browser-diagnostic" };
+            };
+            const vm = {
+                ...modal.data(), ...modal.methods, document: { id: "doc" }, operationId: "operation",
+            };
+            await vm.reportBrowserFailure(new Error("PRIVATE PIN=1234 0x80090016"), "browser_sign");
+            assert.deepEqual(args, ["doc", "browser_sign", "0X80090016", "operation"]);
+            assert.equal(vm.diagnosticId, "browser-diagnostic");
+            let resolve;
+            marketplaceApi.reportSbisClientError = () => new Promise((done) => { resolve = done; });
+            const pending = vm.reportBrowserFailure(new Error("PRIVATE"), "browser_sign");
+            vm.operationId = "another-operation";
+            resolve({ diagnosticId: "stale-diagnostic" });
+            await pending;
+            assert.equal(vm.diagnosticId, "browser-diagnostic");
         });
 
         await context.test("already completed stub check updates document instead of reporting unsigned stub", async () => {

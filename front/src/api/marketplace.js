@@ -1550,10 +1550,11 @@ export const marketplaceApi = {
     },
 
     /** СБИС: подготовить подписание документа, вернёт вложения (base64) для подписи. */
-    prepareSbisSigning(uuid, certificateThumbprint = "") {
+    prepareSbisSigning(uuid, certificateThumbprint = "", operationId = "") {
         return http.request(`/edo/documents/${uuid}/sbis/prepare`, {
             method: "POST",
             timeoutMs: EDO_RPC_TIMEOUT_MS,
+            headers: operationId ? { "X-EDO-Operation-ID": operationId } : {},
             body: certificateThumbprint ? { certificate_thumbprint: certificateThumbprint } : {},
         });
     },
@@ -1563,11 +1564,20 @@ export const marketplaceApi = {
      * @param {string} uuid
      * @param {Array<{id: string, signature: string}>} signatures
      */
-    executeSbisSigning(uuid, signatures) {
+    executeSbisSigning(uuid, signatures, operationId = "") {
         return http.request(`/edo/documents/${uuid}/sbis/execute`, {
             method: "POST",
             timeoutMs: EDO_RPC_TIMEOUT_MS,
+            headers: operationId ? { "X-EDO-Operation-ID": operationId } : {},
             body: { signatures },
+        });
+    },
+
+    reportSbisClientError(uuid, phase, code, operationId) {
+        return http.request(`/edo/documents/${uuid}/sbis/client-error`, {
+            method: "POST", timeoutMs: 3000,
+            headers: operationId ? { "X-EDO-Operation-ID": operationId } : {},
+            body: { phase, code },
         });
     },
 

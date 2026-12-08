@@ -8,7 +8,6 @@ use App\Enums\Edo\EdoProvider;
 use App\Models\Organization;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
 
@@ -42,31 +41,70 @@ final class SbisClient
      */
     public function request(string $method, array $params = []): array
     {
-        Log::channel('edo')->info("SBIS: {$method}", ['organization_id' => $this->organization->id]);
-
-        $response = $this->rawRequest($method, $params, $this->sessionId());
-
-        if ($this->isSessionError($response)) {
-            $this->forgetSession();
-            $response = $this->rawRequest($method, $params, $this->sessionId());
-        }
-
-        $result = $this->decode($response);
-        if (
-            in_array($method, [
-            'СБИС.ПрочитатьДокумент', 'СБИС.ПодготовитьДействие',
-            'СБИС.ЗаписатьВложение', 'СБИС.ВыполнитьДействие', 'СБИС.ЗаписатьДокумент',
-            ], true)
-        ) {
-            Log::channel('edo')->info('SBIS: RPC result', [
-                'organization_id' => $this->organization->id,
-                'method' => $method,
-                'request' => SbisLogPayload::redact($params),
-                'response' => SbisLogPayload::redact($result),
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
+        $started = hrtime(true);
+        $rpcId = (string) Str::uuid();
+        $attempt = 1;
+        $response = null;
+        $context = ['rpc_id' => $rpcId, 'organization_id' => $this->organization->id, 'method' => $method];
+        $trace->event("SBIS: {$method}", [...$context, 'request_summary' => self::summary($params)]);
+        try {
+            $response = $this->rawRequest($method, $params, $this->sessionId(), $rpcId);
+            if ($this->isSessionError($response)) {
+                $attempt = 2;
+                $trace->event('SBIS: session retry', [...$context, 'attempt' => $attempt]);
+                $this->forgetSession();
+                $response = $this->rawRequest($method, $params, $this->sessionId(), $rpcId);
+            }
+            $result = $this->decode($response);
+            $trace->event('SBIS: RPC result', [
+                ...$context, 'attempts' => $attempt, 'http_status' => $response->status(),
+                'duration_ms' => round((hrtime(true) - $started) / 1e6, 2),
+                'summary' => self::summary($result),
+                'rpc_envelope_valid' => is_array($response->json()) && array_key_exists('result', $response->json()),
+                ...(in_array($method, [
+                    'СБИС.ПрочитатьДокумент', 'СБИС.ПодготовитьДействие', 'СБИС.ЗаписатьДокумент',
+                    'СБИС.ЗаписатьВложение', 'СБИС.ВыполнитьДействие',
+                ], true) ? ['request' => SbisLogPayload::redact($params),
+                    'response' => SbisLogPayload::redact($result)] : []),
             ]);
-        }
 
-        return $result;
+            return $result;
+        } catch (\Throwable $e) {
+            $trace->event('SBIS: RPC failed', [
+                ...$context, 'attempts' => $attempt, 'http_status' => $response?->status(),
+                'duration_ms' => round((hrtime(true) - $started) / 1e6, 2),
+                'exception_type' => $e::class,
+                'rpc_error_code' => $e instanceof SbisRpcException ? $e->rpcCode : null,
+                'message' => $e instanceof \Illuminate\Database\QueryException
+                    ? 'Database error: ' . $e->getCode() : SbisLogPayload::text($e->getMessage()),
+                'request' => SbisLogPayload::redact($params),
+            ], 'error');
+            throw $e;
+        }
+    }
+
+    /** Краткая сводка не должна менять обработку неоднозначного ответа. */
+    private static function summary(array $value): array
+    {
+        $documents = SbisSigningResponse::objects($value['Документ'] ?? $value);
+        $document = $documents[0] ?? [];
+        $stages = SbisSigningResponse::objects($document['Этап'] ?? []);
+
+        return [
+            'document_count' => count($documents), 'external_id' => $document['Идентификатор'] ?? null,
+            'type' => $document['Тип'] ?? null, 'state' => $document['Состояние'] ?? null,
+            'revisions' => array_column(SbisSigningResponse::objects($document['Редакция'] ?? []), 'Идентификатор'),
+            'attachment_count' => count(SbisSigningResponse::objects($document['Вложение'] ?? [])),
+            'stages' => array_map(static fn (array $stage): array => [
+                'id' => $stage['Идентификатор'] ?? null, 'name' => $stage['Название'] ?? null,
+                'attachment_count' => count(SbisSigningResponse::objects($stage['Вложение'] ?? [])),
+                'actions' => array_map(static fn (array $action): array => array_intersect_key(
+                    $action,
+                    array_flip(['Название', 'ТребуетПодписания', 'ТребуетКомментария']),
+                ), SbisSigningResponse::objects($stage['Действие'] ?? [])),
+            ], $stages),
+        ];
     }
 
     /**
@@ -95,10 +133,14 @@ final class SbisClient
         $result = $response->json();
 
         if ($response->failed() || isset($result['error']) || !is_string($result['result'] ?? null)) {
-            $message = is_array($result) ? (string) ($result['error']['message'] ?? $response->body()) : $response->body();
-            Log::channel('edo')->error('SBIS: ошибка авторизации', ['organization_id' => $this->organization->id, 'message' => $message]);
+            app(\App\Services\Edo\EdoDiagnostics::class)->event(
+                'SBIS: authentication failed',
+                ['organization_id' => $this->organization->id,
+                    'http_status' => $response->status(), 'rpc_error_code' => $result['error']['code'] ?? null],
+                'error',
+            );
 
-            throw new RuntimeException('Ошибка авторизации в СБИС: ' . $message);
+            throw new RuntimeException('Ошибка авторизации в СБИС. Проверьте логин, пароль и права аккаунта.');
         }
 
         $sessionId = $result['result'];
@@ -137,19 +179,34 @@ final class SbisClient
             ->connectTimeout($this->connectTimeout)
             ->get($url);
 
-        $response = $get($this->sessionId());
-        if ($response->status() === 401 || $response->status() === 403) {
-            $this->forgetSession();
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
+        $started = hrtime(true);
+        $context = ['organization_id' => $this->organization->id, 'host' => parse_url($url, PHP_URL_HOST)];
+        $trace->event('SBIS: file download started', $context);
+        try {
             $response = $get($this->sessionId());
+            if ($response->status() === 401 || $response->status() === 403) {
+                $trace->event('SBIS: file download session retry', $context);
+                $this->forgetSession();
+                $response = $get($this->sessionId());
+            }
+            if ($response->failed()) {
+                throw new RuntimeException("Не удалось скачать файл из СБИС: HTTP {$response->status()}");
+            }
+            $trace->event('SBIS: file download completed', [
+                ...$context, 'http_status' => $response->status(), 'bytes' => strlen($response->body()),
+                'duration_ms' => round((hrtime(true) - $started) / 1e6, 2),
+            ]);
+
+            return base64_encode($response->body());
+        } catch (\Throwable $e) {
+            $trace->event('SBIS: file download failed', [
+                ...$context, 'duration_ms' => round((hrtime(true) - $started) / 1e6, 2),
+                'exception_type' => $e::class, 'message' => $e instanceof \Illuminate\Database\QueryException
+                    ? 'Database error: ' . $e->getCode() : SbisLogPayload::text($e->getMessage()),
+            ], 'error');
+            throw $e;
         }
-
-        if ($response->failed()) {
-            Log::channel('edo')->error('SBIS: ошибка скачивания файла', ['status' => $response->status()]);
-
-            throw new RuntimeException("Не удалось скачать файл из СБИС: HTTP {$response->status()}");
-        }
-
-        return base64_encode($response->body());
     }
 
     private function sessionId(): string
@@ -177,7 +234,7 @@ final class SbisClient
     /**
      * @param array<string, mixed> $params
      */
-    private function rawRequest(string $method, array $params, string $sessionId): Response
+    private function rawRequest(string $method, array $params, string $sessionId, string $rpcId): Response
     {
         return Http::withHeaders([
             'X-SBISSessionID' => $sessionId,
@@ -191,7 +248,7 @@ final class SbisClient
                 'jsonrpc' => '2.0',
                 'method'  => $method,
                 'params'  => $params,
-                'id'      => Str::uuid()->toString(),
+                'id'      => $rpcId,
             ]);
     }
 
@@ -214,7 +271,11 @@ final class SbisClient
         $result = $response->json();
 
         if (is_array($result) && isset($result['error'])) {
-            Log::channel('edo')->error('SBIS: ошибка RPC', ['error' => $result['error']]);
+            app(\App\Services\Edo\EdoDiagnostics::class)->event(
+                'SBIS: provider error',
+                ['error' => SbisLogPayload::redact($result['error'])],
+                'error',
+            );
             $error = $result['error'];
             $details = is_array($error) ? trim((string) ($error['details'] ?? '')) : '';
 
@@ -226,7 +287,11 @@ final class SbisClient
         }
 
         if ($response->failed()) {
-            Log::channel('edo')->error('SBIS: ошибка HTTP', ['status' => $response->status(), 'body' => mb_substr($response->body(), 0, 2000)]);
+            app(\App\Services\Edo\EdoDiagnostics::class)->event(
+                'SBIS: HTTP failed',
+                ['http_status' => $response->status()],
+                'error',
+            );
 
             throw new RuntimeException("Ошибка HTTP при запросе к СБИС: {$response->status()}");
         }

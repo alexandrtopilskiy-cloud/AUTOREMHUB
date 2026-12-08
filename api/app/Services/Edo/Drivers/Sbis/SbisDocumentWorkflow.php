@@ -98,13 +98,16 @@ final class SbisDocumentWorkflow
      */
     public function prepare(EdoDocument $document, Organization $actor, ?string $thumbprint = null): array
     {
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
         $side = $this->assertSbis($document, $actor);
+        $trace->bindDocument($document, $side);
         $documentId = $this->documentId($document, $side);
         $client = $this->clients->make($actor);
         // Старую подготовку нельзя использовать после ошибки или повторного запроса.
         $meta = $this->meta($document);
         unset($meta['sign']);
         $document->forceFill(['meta' => $meta])->save();
+        $trace->checkpoint('prepare.read_document');
         $read = SbisSigningResponse::document($client->readDocument($documentId));
         if ($this->completed($document, $read, $side)) {
             return ['alreadyCompleted' => true];
@@ -113,11 +116,17 @@ final class SbisDocumentWorkflow
             $read = app(SbisDraftReplacement::class)->replace($document, $read, $client);
             $documentId = $this->documentId($document, $side);
         }
+        $trace->bindDocument($document, $side);
+        $trace->checkpoint('prepare.resolve_stage');
         $revisionId = SbisSigningResponse::revision($read);
         $stage = $this->signingStage($read, $side);
         if ($thumbprint !== null && $thumbprint !== '') {
             $stage['Действие'][0]['Сертификат'] = ['Отпечаток' => $thumbprint];
         }
+        $trace->checkpoint('prepare.provider_action', [
+            'revision_id' => $revisionId, 'stage_id' => $stage['Идентификатор'] ?? null,
+            'action' => $stage['Действие'][0]['Название'], 'certificate_selected' => !empty($thumbprint),
+        ]);
         $prepared = SbisSigningResponse::document($client->request('СБИС.ПодготовитьДействие', [
             'Документ' => [...SbisSigningResponse::address($documentId, $revisionId), 'Этап' => $stage],
         ]));
@@ -144,6 +153,7 @@ final class SbisDocumentWorkflow
         $stageId = (string) ($preparedStage['Идентификатор'] ?? ($stage['Идентификатор'] ?? ''));
         $stageName = (string) ($preparedStage['Название'] ?? $stage['Название'] ?? '');
         $action = (string) $stage['Действие'][0]['Название'];
+        $trace->checkpoint('prepare.resolve_attachments');
         $rows = $this->signingRows($prepared, $preparedStage, $side);
         if (!$this->hasSigningFiles($rows)) {
             // Повторно читаем только после подготовки: локальный PDF/старый XML подписывать нельзя.
@@ -162,6 +172,7 @@ final class SbisDocumentWorkflow
             }
             $rows = array_replace_recursive($this->signingRows($fresh, $freshStage, $side), $rows);
         }
+        $trace->checkpoint('prepare.download_files', ['attachment_count' => count($rows)]);
         $attachments = $this->signingFiles($rows, $client);
         if ($attachments === []) {
             Log::channel('edo')->warning('SBIS: нет вложений для подписи после повторного чтения', [
@@ -212,6 +223,8 @@ final class SbisDocumentWorkflow
 
         Log::channel('edo')->info("SBIS: подготовлено «{$action}» для {$document->number}", ['side' => $side, 'attachments' => count($attachments)]);
 
+        $trace->checkpoint('prepare.ready_for_browser', ['attachment_count' => count($attachments)]);
+
         return ['side' => $side, 'action' => $action, 'stage' => $stageName, 'attachments' => $attachments];
     }
 
@@ -222,7 +235,10 @@ final class SbisDocumentWorkflow
      */
     public function execute(EdoDocument $document, Organization $actor, array $signatures): EdoDocument
     {
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
         $side = $this->assertSbis($document, $actor);
+        $trace->bindDocument($document, $side);
+        $trace->checkpoint('execute.validate_signatures', ['signature_count' => count($signatures)]);
         $sign = $this->meta($document)['sign'] ?? null;
 
         if (
@@ -246,6 +262,10 @@ final class SbisDocumentWorkflow
         }
 
         $client = $this->clients->make($actor);
+        $trace->checkpoint('execute.read_document', [
+            'revision_id' => $sign['revisionId'] ?? null, 'stage_id' => $sign['stageId'] ?? null,
+            'action' => $sign['action'] ?? null, 'attachment_count' => count($sign['attachments']),
+        ]);
         $read = SbisSigningResponse::document($client->readDocument((string) $sign['documentId']));
         if ($this->completed($document, $read, $side)) {
             $meta = $this->meta($document);
@@ -260,6 +280,7 @@ final class SbisDocumentWorkflow
             throw new ApiException(409, 'EDO_REVISION_CHANGED', 'Редакция документа в СБИС изменилась. Подготовьте подпись заново.');
         }
 
+        $trace->checkpoint('execute.verify_revision_and_files');
         $this->assertPreparedContent($sign, $read, $client);
 
         $stage = array_filter([
@@ -277,10 +298,12 @@ final class SbisDocumentWorkflow
 
         $address = SbisSigningResponse::address((string) $sign['documentId'], $revisionId);
         // Явная загрузка откреплённых подписей по документированной схеме.
+        $trace->checkpoint('execute.upload_signatures');
         $uploaded = SbisSigningResponse::document($client->request('СБИС.ЗаписатьВложение', [
             'Документ' => [...$address, 'Вложение' => $stage['Вложение'],
                 'Этап' => array_diff_key($stage, ['Вложение' => true, 'Действие' => true])],
         ]));
+        $trace->checkpoint('execute.confirm_ukep');
         $evidence = $this->confirmSignatures($uploaded, $sign, $client);
         $meta = $this->meta($document);
         $meta['ukep'][$side] = $evidence;
@@ -289,10 +312,12 @@ final class SbisDocumentWorkflow
             static fn (string $id): array => ['Идентификатор' => $id],
             array_values((array) $sign['attachments']),
         );
+        $trace->checkpoint('execute.perform_action');
         $result = SbisSigningResponse::document($client->request('СБИС.ВыполнитьДействие', [
             'Документ' => [...$address, 'Этап' => $stage],
         ]));
 
+        $trace->checkpoint('execute.verify_provider_result');
         $state = is_array($result['Состояние'] ?? null) ? $result['Состояние'] : [];
         $status = self::statusFromState((string) ($state['Название'] ?? ''), $side);
         if ($status === null || in_array($status, [EdoDocumentStatus::Draft, EdoDocumentStatus::ToSign], true)) {
@@ -326,6 +351,7 @@ final class SbisDocumentWorkflow
             'last_synced_at' => now(),
         ])->save();
 
+        $trace->checkpoint('execute.completed', ['document_status' => $document->status->value]);
         Log::channel('edo')->info("SBIS: выполнено «{$sign['action']}» для {$document->number}", ['side' => $side, 'status' => $document->status->value]);
 
         return $document;

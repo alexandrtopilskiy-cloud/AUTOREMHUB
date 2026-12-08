@@ -42,6 +42,11 @@ final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormaliz
         $metadata = SbisXmlMetadataExtractor::extractUpdMetadata($xmlContent);
         $externalId = $this->externalId($request);
 
+        app(\App\Services\Edo\EdoDiagnostics::class)->checkpoint('generation.write_structured', [
+            'document_number' => $request->number, 'external_document_id' => $externalId,
+            'actual_type' => null, 'actual_id' => null,
+            'expected_type' => $metadata['Тип'],
+        ]);
         $response = $this->client->request('СБИС.ЗаписатьДокумент', ['Документ' => [
             'Идентификатор'   => $externalId,
             'Дата'            => $metadata['Дата'],
@@ -58,6 +63,8 @@ final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormaliz
             'Контрагент'      => $this->party($request->receiver),
         ]]);
 
+        $this->recordRegistration($response, $metadata['Тип']);
+
         return $this->result($request, $externalId, $response, $metadata['Номер']);
     }
 
@@ -70,6 +77,11 @@ final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormaliz
 
         $externalId = $this->externalId($request);
 
+        app(\App\Services\Edo\EdoDiagnostics::class)->checkpoint('generation.write_pdf', [
+            'document_number' => $request->number, 'external_document_id' => $externalId,
+            'actual_type' => null, 'actual_id' => null,
+            'expected_type' => self::nonFormalizedType($request->type),
+        ]);
         $response = $this->client->request('СБИС.ЗаписатьДокумент', ['Документ' => [
             'Идентификатор'   => $externalId,
             'Дата'            => $request->date->format('d.m.Y'),
@@ -87,7 +99,22 @@ final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormaliz
             'Контрагент'      => $this->party($request->receiver),
         ]]);
 
+        $this->recordRegistration($response, self::nonFormalizedType($request->type));
+
         return $this->result($request, $externalId, $response, $request->number);
+    }
+
+    private function recordRegistration(array $response, string $expectedType): void
+    {
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
+        $trace->checkpoint('generation.registered', [
+            'actual_type' => $response['Тип'] ?? null, 'actual_id' => $response['Идентификатор'] ?? null,
+        ]);
+        if (isset($response['Тип']) && $response['Тип'] !== $expectedType) {
+            $trace->event('EDO: provider contract mismatch', [
+                'expected_type' => $expectedType, 'actual_type' => $response['Тип'],
+            ], 'warning');
+        }
     }
 
     public function addAttachment(string $externalId, EdoFile $file): void

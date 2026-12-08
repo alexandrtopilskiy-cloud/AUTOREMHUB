@@ -56,6 +56,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
         // JSON-контракт API применяется ко всем маршрутам api-группы.
         $middleware->api(prepend: [
+            \App\Http\Middleware\TraceEdoOperation::class,
             EnsureJsonBody::class,
         ]);
 
@@ -70,6 +71,19 @@ return Application::configure(basePath: dirname(__DIR__))
 
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->dontReport([ApiException::class]);
+
+        // ЭДО уже пишет безопасную диагностику без аргументов стека/секретных URL.
+        $exceptions->report(function (Throwable $e) {
+            $request = request();
+            if ($request->attributes->has('edo_diagnostic')) {
+                [$status, $code] = ApiErrorRenderer::resolve($e, $request);
+                app(\App\Services\Edo\EdoDiagnostics::class)->failure($e, $status, $code);
+
+                return false;
+            }
+
+            return null;
+        });
 
         $exceptions->shouldRenderJsonWhen(
             static fn (Request $request, Throwable $e): bool =>

@@ -79,6 +79,16 @@ final class ApiErrorRenderer
             $error['fields'] = $fields;
         }
 
+        $diagnostic = $request->attributes->get('edo_diagnostic');
+        if (is_array($diagnostic)) {
+            if (!$request->attributes->get('edo_failure_logged')) {
+                app(\App\Services\Edo\EdoDiagnostics::class)->failure($e, $status, $code);
+            }
+            $error = [...$error, ...$diagnostic];
+            $headers['X-Request-ID'] = $diagnostic['diagnosticId'];
+            $headers['X-EDO-Operation-ID'] = $diagnostic['operationId'];
+        }
+
         return response()->json(['error' => $error], $status, $headers);
     }
 }
