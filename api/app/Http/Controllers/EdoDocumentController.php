@@ -117,6 +117,25 @@ final class EdoDocumentController
         return response()->json(['stub' => false, ...$prepared]);
     }
 
+    /** Сбой браузерного КриптоПро без секретов, сертификатов и текста исключения. */
+    public function sbisClientError(Request $request, string $uuid): JsonResponse
+    {
+        $document = EdoDocument::resolveForUser($request->user(), $uuid);
+        $data = $request->validate([
+            'phase' => ['required', 'in:certificate_lookup,browser_sign'],
+            'code' => ['required', 'string', 'regex:/\A[A-Z0-9_]{1,80}\z/'],
+        ]);
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
+        $trace->bindDocument($document, (string) SbisDocumentWorkflow::side(
+            $document,
+            (int) $request->user()->organization_id,
+        ));
+        $trace->checkpoint('browser.' . $data['phase']);
+        $trace->event('EDO: browser failure', ['client_error_code' => $data['code']], 'warning');
+
+        return response()->json($trace->identifiers());
+    }
+
     /** СБИС: выполнить подготовленное действие с подписями вложений. */
     public function sbisExecute(Request $request, string $uuid, SbisDocumentWorkflow $workflow): EdoDocumentResource
     {

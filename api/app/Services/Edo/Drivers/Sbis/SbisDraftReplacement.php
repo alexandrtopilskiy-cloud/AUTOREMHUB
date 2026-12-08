@@ -32,6 +32,8 @@ final class SbisDraftReplacement
 
     private function replaceLocked(EdoDocument $document, array $original, SbisClient $client): array
     {
+        $trace = app(\App\Services\Edo\EdoDiagnostics::class);
+        $trace->checkpoint('replacement.inspect_source');
         $oldId = (string) $document->external_id;
         $document->refresh();
         if ($document->external_id !== $oldId) {
@@ -72,14 +74,20 @@ final class SbisDraftReplacement
             );
         }
 
+        $trace->checkpoint('replacement.reserved', [
+            'old_document_id' => $oldId, 'replacement_id' => $pending['id'],
+            'expected_type' => $type, 'new_reservation' => $newReservation,
+        ]);
         $candidate = null;
         if (!$newReservation) {
+            $trace->checkpoint('replacement.recover_pending');
             try {
                 $candidate = SbisSigningResponse::document($client->readDocument($pending['id']));
             } catch (SbisRpcException $e) {
                 if (!$e->isDocumentMissing()) {
                     throw $e;
                 }
+                $trace->checkpoint('replacement.retry_reserved_id');
             }
         }
         if ($candidate === null) {
@@ -87,6 +95,7 @@ final class SbisDraftReplacement
             foreach ($files as $oldAttachmentId => $file) {
                 $attachments[] = ['Идентификатор' => $pending['attachmentIds'][$oldAttachmentId], 'Файл' => $file];
             }
+            $trace->checkpoint('replacement.create_document');
             $client->request('СБИС.ЗаписатьДокумент', ['Документ' => [
                 'Идентификатор' => $pending['id'], 'Тип' => $type,
                 'Дата' => $original['Дата'] ?? $document->document_date->format('d.m.Y'),
@@ -98,6 +107,9 @@ final class SbisDraftReplacement
             ]]);
             $candidate = SbisSigningResponse::document($client->readDocument($pending['id']));
         }
+        $trace->checkpoint('replacement.validate_document', [
+            'actual_type' => $candidate['Тип'] ?? null, 'actual_id' => $candidate['Идентификатор'] ?? null,
+        ]);
         if (($candidate['Идентификатор'] ?? '') !== $pending['id'] || ($candidate['Тип'] ?? '') !== $type) {
             throw new ApiException(
                 422,
@@ -171,6 +183,8 @@ final class SbisDraftReplacement
             'external_id' => $pending['id'], 'external_uuid' => $pending['id'], 'meta' => $meta,
             'status' => EdoDocumentStatus::Draft, 'sent_at' => null,
         ])->save();
+        $trace->bindDocument($document, SbisDocumentWorkflow::SENDER);
+        $trace->checkpoint('replacement.activated');
         Log::channel('edo')->info('SBIS: неподписанный SimpleDoc заменён новым черновиком', [
             'old_document_id' => $oldId, 'new_document_id' => $pending['id'], 'type' => $type,
         ]);

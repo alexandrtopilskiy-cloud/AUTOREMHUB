@@ -9,6 +9,20 @@ use PHPUnit\Framework\TestCase;
 
 final class SbisLogPayloadTest extends TestCase
 {
+    public function testMasksSecretsInsideFreeTextAndEnglishPayloadFields(): void
+    {
+        $value = SbisLogPayload::redact([
+            'message' => 'timeout https://files.example/private?token=PRIVATE Bearer PRIVATE password=PRIVATE',
+            'details' => '{"password":"PRIVATE","token":"PRIVATE"}',
+            'signature_base64' => 'PRIVATE', 'pin' => 'PRIVATE', 'authorization' => 'PRIVATE',
+            'file_content' => 'PRIVATE', 'xml_content' => 'PRIVATE', 'login' => 'PRIVATE',
+        ]);
+        $json = json_encode($value, JSON_THROW_ON_ERROR);
+        $this->assertStringNotContainsString('PRIVATE', $json);
+        $this->assertStringNotContainsString('https://files.example', $json);
+        $this->assertTrue($value['pin']['redacted']);
+    }
+
     public function testKeepsFullStructureAndRemovesFilesSignaturesLinksAndCredentials(): void
     {
         $response = ['Этап' => [['Идентификатор' => 'stage', 'Действие' => [['Название' => 'Отправить']],

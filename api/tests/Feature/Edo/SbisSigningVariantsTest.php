@@ -144,7 +144,7 @@ final class SbisSigningVariantsTest extends TestCase
         $logger->shouldReceive('info')->andReturnUsing(static function ($message, array $context = []) use (&$records): void {
             $records[] = $context;
         });
-        $logger->shouldReceive('warning')->once();
+        $logger->shouldReceive('warning')->atLeast()->once();
         $emptyRead = $this->read();
         unset($emptyRead['Вложение']);
         $this->rpc($prepared, [$emptyRead, $emptyRead]);
@@ -152,7 +152,7 @@ final class SbisSigningVariantsTest extends TestCase
         $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertUnprocessable()->assertJsonPath('error.code', 'EDO_NOTHING_TO_SIGN');
         $responses = array_values(array_filter($records, static fn (array $row): bool =>
-            ($row['method'] ?? '') === 'СБИС.ПодготовитьДействие'));
+            ($row['method'] ?? '') === 'СБИС.ПодготовитьДействие' && array_key_exists('response', $row)));
         $this->assertSame($prepared, $responses[0]['response']);
         $this->assertArrayNotHasKey('sign', $document->fresh()->meta);
     }
