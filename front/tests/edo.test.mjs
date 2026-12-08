@@ -89,6 +89,35 @@ test("EDO registry follows the selected organization account", async (context) =
             assert.equal(vm.error, "");
         });
 
+        await context.test("empty signing batch cannot execute sending", async () => {
+            let calls = 0;
+            marketplaceApi.prepareSbisSigning = async () => ({ attachments: [] });
+            marketplaceApi.executeSbisSigning = async () => { calls += 1; };
+            const vm = {
+                ...modal.data(), ...modal.methods,
+                document: { id: "doc" }, selected: { thumbprint: "A".repeat(40) }, $emit: () => {},
+            };
+            await vm.sign();
+            assert.equal(calls, 0);
+            assert.match(vm.error, /Документ не отправлен/);
+        });
+
+        await context.test("sign dialog explains separate signatures of both parties", async () => {
+            const app = createSSRApp({
+                ...modal, mounted() {},
+                props: ["document"],
+                data: () => ({ ...modal.data(), loading: false }),
+            }, {
+                document: { id: "doc", direction: "outgoing", signatures: {
+                    sender: { confirmed: true }, receiver: { confirmed: false },
+                } },
+            });
+            const html = await renderToString(app);
+            assert.match(html, /УКЭП подтверждена/);
+            assert.match(html, /отдельное подписание в своём ЛК/);
+            assert.match(html, /только после подтверждения подписи отправителя/);
+        });
+
         await context.test("already completed stub check updates document instead of reporting unsigned stub", async () => {
             const completed = { id: "doc", status: "sended" };
             marketplaceApi.prepareSbisSigning = async () => ({ alreadyCompleted: true, document: completed });

@@ -52,8 +52,8 @@ final class SbisSigningVariantsTest extends TestCase
             'first stage is unrelated' => [['Этап' => [
                 ['Идентификатор' => 'other', 'Название' => 'Архив', 'Вложение' => []], $stage,
             ]]],
-            'only required attachments' => [['Этап' => [$stage], 'Вложение' => [[
-                'Идентификатор' => 'other-file', 'ТребуемоеДействие' => 'Нет',
+            'unsigned service attachments are excluded' => [['Этап' => [$stage], 'Вложение' => [[
+                'Идентификатор' => 'other-file', 'Служебный' => 'Да', 'ТребуемоеДействие' => 'Нет',
                 'Файл' => ['ДвоичныеДанные' => 'T0xE'],
             ]]]],
         ];
@@ -83,7 +83,7 @@ final class SbisSigningVariantsTest extends TestCase
         $fresh['Вложение'] = [['Идентификатор' => 'file-1', 'Файл' => ['ДвоичныеДанные' => 'TkVX']]];
         $this->rpc(['Этап' => []], [$this->read(), $fresh]);
 
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertOk()->assertJsonPath('attachments.0.content', 'TkVX');
         Http::assertSentCount(3);
     }
@@ -94,7 +94,7 @@ final class SbisSigningVariantsTest extends TestCase
         $this->rpc(['Вложение' => [['Идентификатор' => 'file-1', 'Файл' => [
             'Ссылка' => 'https://files.sbis.ru/act.pdf?private=secret',
         ]]]]);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertOk()->assertJsonPath('attachments.0.content', base64_encode('PDF-from-SBIS'));
     }
 
@@ -106,7 +106,7 @@ final class SbisSigningVariantsTest extends TestCase
             ['Идентификатор' => 'file-2'],
         ]]);
 
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertUnprocessable()->assertJsonPath('error.code', 'EDO_ATTACHMENT_CONTENT_MISSING');
         $this->assertArrayNotHasKey('sign', $document->fresh()->meta);
     }
@@ -114,8 +114,8 @@ final class SbisSigningVariantsTest extends TestCase
     public function testAlreadySentDocumentDoesNotPrepareOrResend(): void
     {
         [$document, $user] = $this->environment();
-        $this->rpc([], [['Состояние' => ['Название' => 'Отправлен']]]);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->rpc([], [$this->sent($document)]);
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertOk()->assertJsonPath('alreadyCompleted', true)
             ->assertJsonPath('document.status', 'sended');
         Http::assertSentCount(1);
@@ -124,8 +124,8 @@ final class SbisSigningVariantsTest extends TestCase
     public function testExecutionRetryReadsConfirmedStateWithoutUploadingSignaturesAgain(): void
     {
         [$document, $user] = $this->environment();
-        $this->rpc($this->prepared(), [$this->read(), ['Состояние' => ['Название' => 'Отправлен']]]);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))->assertOk();
+        $this->rpc($this->prepared(), [$this->read(), $this->sent($document)]);
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])->assertOk();
         $this->postJson($this->url($document, 'execute'), ['signatures' => [['id' => 'file-1', 'signature' => 'U0lH']]])
             ->assertOk()->assertJsonPath('data.status', 'sended');
         Http::assertNotSent(static fn (RpcRequest $request) => in_array($request['method'], [
@@ -145,9 +145,11 @@ final class SbisSigningVariantsTest extends TestCase
             $records[] = $context;
         });
         $logger->shouldReceive('warning')->once();
-        $this->rpc($prepared);
+        $emptyRead = $this->read();
+        unset($emptyRead['Вложение']);
+        $this->rpc($prepared, [$emptyRead, $emptyRead]);
 
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertUnprocessable()->assertJsonPath('error.code', 'EDO_NOTHING_TO_SIGN');
         $responses = array_values(array_filter($records, static fn (array $row): bool =>
             ($row['method'] ?? '') === 'СБИС.ПодготовитьДействие'));
@@ -161,7 +163,7 @@ final class SbisSigningVariantsTest extends TestCase
         $read = $this->read();
         $read['Этап'][] = array_replace($read['Этап'][0], ['Идентификатор' => 'stage-2']);
         $this->rpc([], [$read]);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertUnprocessable()->assertJsonPath('error.code', 'EDO_AMBIGUOUS_STAGE');
         Http::assertSentCount(1);
     }
@@ -172,7 +174,7 @@ final class SbisSigningVariantsTest extends TestCase
         $read = $this->read();
         $read['Этап'][0]['Действие'] = [['Название' => 'Удалить']];
         $this->rpc([], [$read]);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])
             ->assertUnprocessable()->assertJsonPath('error.code', 'EDO_NO_ACTION');
     }
 
@@ -182,7 +184,7 @@ final class SbisSigningVariantsTest extends TestCase
         $changed = $this->read();
         $changed['Редакция']['Идентификатор'] = 'revision-2';
         $this->rpc($this->prepared(), [$this->read(), $changed]);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))->assertOk();
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])->assertOk();
         $this->postJson($this->url($document, 'execute'), ['signatures' => [['id' => 'file-1', 'signature' => 'U0lH']]])
             ->assertConflict()->assertJsonPath('error.code', 'EDO_REVISION_CHANGED');
         Http::assertNotSent(static fn (RpcRequest $request) => $request['method'] === 'СБИС.ЗаписатьВложение');
@@ -210,7 +212,7 @@ final class SbisSigningVariantsTest extends TestCase
     {
         [$document, $user] = $this->environment();
         $this->rpc($this->prepared(), [], []);
-        $this->actingAs($user)->postJson($this->url($document, 'prepare'))->assertOk();
+        $this->actingAs($user)->postJson($this->url($document, 'prepare'), ['certificate_thumbprint' => self::CERTIFICATE])->assertOk();
         $this->postJson($this->url($document, 'execute'), ['signatures' => [['id' => 'file-1', 'signature' => 'U0lH']]])
             ->assertUnprocessable()->assertJsonPath('error.code', 'EDO_ACTION_NOT_CONFIRMED');
         $this->assertSame(EdoDocumentStatus::Draft, $document->fresh()->status);
@@ -237,10 +239,20 @@ final class SbisSigningVariantsTest extends TestCase
         return '/api/edo/documents/' . $document->uuid . '/sbis/' . $action;
     }
 
+    private function sent(EdoDocument $document): array
+    {
+        return ['Состояние' => ['Название' => 'Отправлен'], 'Вложение' => [[
+            'Идентификатор' => 'file-1', 'Подпись' => [['Сертификат' => [
+                'ИНН' => $document->organization->inn, 'Квалифицированный' => 'Да',
+            ]]],
+        ]]];
+    }
+
     private function read(): array
     {
         return ['Идентификатор' => 'sbis-document', 'Редакция' => ['Идентификатор' => 'revision-1'],
             'Состояние' => ['Название' => 'Черновик'],
+            'Вложение' => [['Идентификатор' => 'file-1', 'Файл' => ['ДвоичныеДанные' => 'TkVX']]],
             'Этап' => [['Идентификатор' => 'stage-1', 'Название' => 'Отправка',
                 'Действие' => [['Название' => 'Отправить', 'ТребуетПодписания' => 'Да']]]]];
     }
@@ -261,7 +273,11 @@ final class SbisSigningVariantsTest extends TestCase
             $result = match ($request['method']) {
                 'СБИС.ПрочитатьДокумент' => $reads[$index++] ?? $this->read(),
                 'СБИС.ПодготовитьДействие' => $prepared,
-                'СБИС.ЗаписатьВложение' => ['Идентификатор' => 'sbis-document'],
+                'СБИС.ЗаписатьВложение' => ['Идентификатор' => 'sbis-document',
+                    'Редакция' => ['Идентификатор' => 'revision-1'],
+                    'Вложение' => [['Идентификатор' => 'file-1', 'Подпись' => [['Сертификат' => [
+                        'Отпечаток' => self::CERTIFICATE, 'Квалифицированный' => 'Да',
+                    ]]]]]],
                 'СБИС.ВыполнитьДействие' => $execution ?? ['Состояние' => ['Название' => 'Отправлен']],
                 default => throw new \RuntimeException('Unexpected RPC ' . $request['method']),
             };

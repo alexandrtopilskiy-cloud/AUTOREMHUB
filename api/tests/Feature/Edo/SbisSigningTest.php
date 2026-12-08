@@ -39,6 +39,7 @@ final class SbisSigningTest extends TestCase
 
         Http::fake(fn (HttpRequest $request) => match ($request['method']) {
             'СБИС.ПрочитатьДокумент' => Http::response(['result' => [
+                'Вложение' => [['Идентификатор' => 'att-1', 'Файл' => ['ДвоичныеДанные' => 'MTIz']]],
                 'Этап' => [['Идентификатор' => 'stage-1', 'Название' => 'Отправка',
                     'Действие' => [['Название' => 'Отправить']]]],
             ]]),
@@ -53,7 +54,7 @@ final class SbisSigningTest extends TestCase
             default => Http::response(['jsonrpc' => '2.0', 'error' => ['message' => 'unexpected ' . $request['method']]], 500),
         });
 
-        $this->actingAs($senderUser)->postJson("/api/edo/documents/{$document->uuid}/sbis/prepare")
+        $this->actingAs($senderUser)->postJson("/api/edo/documents/{$document->uuid}/sbis/prepare", ["certificate_thumbprint" => str_repeat("A", 40)])
             ->assertOk()
             ->assertJsonPath('stub', true)
             ->assertJsonPath('check.action', 'Отправить')
@@ -78,6 +79,7 @@ final class SbisSigningTest extends TestCase
 
         Http::fake(fn (HttpRequest $request) => match ($request['method']) {
             'СБИС.ПрочитатьДокумент' => Http::response(['result' => [
+                'Вложение' => [['Идентификатор' => 'att-1', 'Файл' => ['ДвоичныеДанные' => 'MTIz']]],
                 'Этап' => [['Идентификатор' => 'stage-1', 'Название' => 'Отправка',
                     'Действие' => [['Название' => 'Отправить']]]],
             ]]),
@@ -94,11 +96,16 @@ final class SbisSigningTest extends TestCase
                 'Идентификатор' => 'sbis-1',
                 'Состояние'     => ['Код' => '2', 'Название' => 'Отправлен'],
             ]]),
-            'СБИС.ЗаписатьВложение' => Http::response(['result' => ['Идентификатор' => 'sbis-1']]),
+            'СБИС.ЗаписатьВложение' => Http::response(['result' => [
+                'Идентификатор' => 'sbis-1',
+                'Вложение' => [['Идентификатор' => 'att-1', 'Подпись' => [['Сертификат' => [
+                    'Отпечаток' => str_repeat('A', 40), 'Квалифицированный' => 'Да',
+                ]]]]],
+            ]]),
             default => Http::response(['jsonrpc' => '2.0', 'error' => ['message' => 'unexpected ' . $request['method']]], 500),
         });
 
-        $prepared = $this->actingAs($senderUser)->postJson("/api/edo/documents/{$document->uuid}/sbis/prepare");
+        $prepared = $this->actingAs($senderUser)->postJson("/api/edo/documents/{$document->uuid}/sbis/prepare", ["certificate_thumbprint" => str_repeat("A", 40)]);
         $prepared->assertOk()
             ->assertJsonPath('side', 'sender')
             ->assertJsonPath('action', 'Отправить')
@@ -183,7 +190,7 @@ final class SbisSigningTest extends TestCase
             ->assertJsonPath('documents.0.canSign', true)
             ->assertJsonPath('documents.0.expectedAction', 'Подписать (получатель)');
 
-        $this->actingAs($receiverUser)->postJson("/api/edo/documents/{$document->uuid}/sbis/prepare")
+        $this->actingAs($receiverUser)->postJson("/api/edo/documents/{$document->uuid}/sbis/prepare", ["certificate_thumbprint" => str_repeat("A", 40)])
             ->assertOk()
             ->assertJsonPath('side', 'receiver')
             ->assertJsonPath('action', 'Утвердить')

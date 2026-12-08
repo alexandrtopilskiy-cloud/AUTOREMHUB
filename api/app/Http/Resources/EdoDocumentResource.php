@@ -91,6 +91,13 @@ final class EdoDocumentResource extends JsonResource
                 ? 'Проверить в СБИС'
                 : ($outgoing ? 'Подписать и отправить' : 'Подписать'),
             'signCheck'       => $meta['sign_check'] ?? null,
+            'signaturePolicy' => 'bilateral_ukep',
+            'signatures'      => [
+                'sender' => ['confirmed' => (bool) ($meta['ukep']['sender']['confirmed'] ?? false),
+                    'at' => $meta['ukep']['sender']['at'] ?? null],
+                'receiver' => ['confirmed' => (bool) ($meta['ukep']['receiver']['confirmed'] ?? false),
+                    'at' => $meta['ukep']['receiver']['at'] ?? null],
+            ],
             'sbisState'       => $meta['sbis_state']['name'] ?? null,
             'error'           => $meta['error'] ?? null,
             'status'          => $this->status,
