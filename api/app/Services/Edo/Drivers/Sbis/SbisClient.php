@@ -218,7 +218,11 @@ final class SbisClient
             $error = $result['error'];
             $details = is_array($error) ? trim((string) ($error['details'] ?? '')) : '';
 
-            throw new RuntimeException('Ошибка СБИС: ' . (is_array($error) ? (string) ($error['message'] ?? '') : (string) $error) . ($details !== '' ? ' (' . $details . ')' : ''));
+            throw new SbisRpcException(
+                is_array($error) ? (string) ($error['message'] ?? '') : (string) $error,
+                is_array($error) ? ($error['code'] ?? null) : null,
+                $details,
+            );
         }
 
         if ($response->failed()) {
