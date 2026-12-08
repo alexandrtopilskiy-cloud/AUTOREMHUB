@@ -442,6 +442,10 @@ final class EdoService
         EdoDocument $document,
         EdoSignature $signature,
     ): void {
+        if ($document->provider === EdoProvider::Sbis) {
+            throw new ApiException(422, 'EDO_USE_SBIS_SIGNING', 'Для СБИС используйте «Подписать и отправить» с УКЭП вложений.');
+        }
+
         if (!$document->isDraft()) {
             throw new ApiException(
                 422,
@@ -487,6 +491,12 @@ final class EdoService
     */
     public function syncStatus(EdoDocument $document): void
     {
+        if ($document->provider === EdoProvider::Sbis) {
+            app(\App\Services\Edo\Drivers\Sbis\SbisDocumentWorkflow::class)->refresh($document, $document->organization);
+
+            return;
+        }
+
         if (!$document->hasExternalId()) {
             throw new ApiException(
                 422,
@@ -528,6 +538,10 @@ final class EdoService
         EdoSignerInfo $signer,
         int $userId,
     ): EdoDocument {
+        if ($document->provider === EdoProvider::Sbis) {
+            throw new ApiException(422, 'EDO_USE_SBIS_SIGNING', 'Входящий документ СБИС нужно подписать УКЭП через подготовку вложений.');
+        }
+
         if (!$document->hasExternalId()) {
             throw new ApiException(422, 'EDO_NO_EXTERNAL_ID', 'Документ ещё не зарегистрирован в ЭДО');
         }

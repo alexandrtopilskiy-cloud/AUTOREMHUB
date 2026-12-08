@@ -85,11 +85,11 @@ final class EdoDocumentController
      */
     public function sbisPrepare(Request $request, string $uuid, SbisDocumentWorkflow $workflow): JsonResponse
     {
-        $validated = $request->validate([
-            'certificate_thumbprint' => ['nullable', 'string', 'regex:/\A(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\z/'],
-        ]);
         $user = $request->user();
         $document = EdoDocument::resolveForUser($user, $uuid);
+        $validated = $request->validate([
+            'certificate_thumbprint' => [SbisDocumentWorkflow::signingStubbed() ? 'nullable' : 'required', 'string', 'regex:/\A(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\z/'],
+        ]);
         $organization = Organization::query()->findOrFail($user->organization_id);
 
         $prepared = $workflow->prepare($document, $organization, $validated['certificate_thumbprint'] ?? null);
@@ -261,7 +261,11 @@ final class EdoDocumentController
     {
         $document = EdoDocument::resolveForUser($request->user(), $uuid);
 
-        $this->service->syncStatus($document);
+        if ($document->provider === EdoProvider::Sbis) {
+            app(SbisDocumentWorkflow::class)->refresh($document, $request->user()->organization);
+        } else {
+            $this->service->syncStatus($document);
+        }
 
         $document->refresh()->load(['organization', 'counterparty']);
 

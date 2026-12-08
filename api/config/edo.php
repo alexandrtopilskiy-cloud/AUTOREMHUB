@@ -94,7 +94,7 @@ return [
      *   cryptopro — подпись в браузере (КриптоПро ЭЦП Browser plug-in)
      *               и отправка получателю.
      */
-    'signing' => env('EDO_SIGNING', 'stub'),
+    'signing' => env('EDO_SIGNING', 'cryptopro'),
 
     /*
     |--------------------------------------------------------------------------

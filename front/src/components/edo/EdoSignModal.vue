@@ -108,9 +108,12 @@ export default {
                     this.$emit("signed", prepared.document);
                     return;
                 }
+                if (!Array.isArray(prepared.attachments) || prepared.attachments.length === 0) {
+                    throw new Error("Нет вложений для подписи. Документ не отправлен.");
+                }
                 this.step = `Подписываем вложения (${prepared.attachments.length})… Подтвердите доступ к ключу, если КриптоПро спросит`;
                 const signatures = await signAttachments(this.selected, prepared.attachments);
-                this.step = `СБИС: «${prepared.action}»…`;
+                this.step = "Проверяем УКЭП в СБИС и завершаем действие…";
                 const response = await marketplaceApi.executeSbisSigning(this.document.id, signatures);
                 this.$emit("signed", response.data || response);
             } catch (error) {
@@ -136,6 +139,11 @@ export default {
                 <span v-if="document.request"> · {{ document.request.number }}</span>
                 <span> · {{ document.counterparty }}</span>
             </p>
+            <div v-if="!stub" class="edo-sign-policy">
+                <span>Отправитель: {{ document.signatures?.sender?.confirmed ? "УКЭП подтверждена" : "требуется УКЭП" }}</span>
+                <span>Получатель: {{ document.signatures?.receiver?.confirmed ? "УКЭП подтверждена" : "отдельное подписание в своём ЛК" }}</span>
+                <small>Документ отправляется только после подтверждения подписи отправителя.</small>
+            </div>
             <template v-if="stub">
                 <p class="edo-sign-muted">
                     Подписание УКЕП отключено на время отладки ЭДО. Будет выполнен
@@ -226,6 +234,14 @@ export default {
 .edo-sign-modal select {
     width: 100%;
     min-height: 38px;
+}
+
+.edo-sign-policy {
+    display: grid;
+    gap: 5px;
+    margin-bottom: 14px;
+    color: var(--muted);
+    font-size: 13px;
 }
 
 .edo-sign-muted {

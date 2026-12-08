@@ -12,6 +12,8 @@ use App\DTO\EdoOrganizationDto;
 use App\DTO\EdoSignature;
 use App\DTO\EdoStructuredRequest;
 use App\Enums\Edo\EdoDocumentStatus;
+use App\Enums\Edo\EdoDocumentType;
+use App\Exceptions\ApiException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -21,13 +23,14 @@ use RuntimeException;
  * СБИС: документы записываются методом СБИС.ЗаписатьДокумент. Повторная
  * запись с тем же «Идентификатор» обновляет документ, а не создаёт новый.
  * Документ остаётся в СБИС черновиком исходящих: подписание и отправка
- * контрагенту — в интерфейсе СБИС (или sendDocument()).
+ * контрагенту — только через SbisDocumentWorkflow с УКЭП каждой стороны.
  */
 final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormalizedProviderInterface
 {
     public function __construct(
         private readonly SbisClient $client,
-    ) {}
+    ) {
+    }
 
     public function createStructuredDocument(EdoStructuredRequest $request): EdoDocumentDto
     {
@@ -71,7 +74,7 @@ final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormaliz
             'Идентификатор'   => $externalId,
             'Дата'            => $request->date->format('d.m.Y'),
             'Номер'           => $request->number,
-            'Тип'             => 'SimpleDoc',
+            'Тип'             => self::nonFormalizedType($request->type),
             'Примечание'      => (string) ($request->meta['note'] ?? ''),
             'Вложение'        => [[
                 'Идентификатор' => (string) Str::uuid(),
@@ -93,32 +96,21 @@ final class SbisProvider implements EdoOutboundProviderInterface, EdoNonFormaliz
         Log::channel('edo')->info("SBIS: addAttachment не используется ({$externalId})");
     }
 
+    /** Старый общий endpoint не умеет подписывать комплект вложений СБИС. */
     public function signDocument(string $externalId, EdoSignature $signature): void
     {
-        $this->action($externalId, 'Подписать', ['Подпись' => $signature->content]);
+        throw new ApiException(422, 'EDO_USE_SBIS_SIGNING', 'Используйте «Подписать и отправить» через подписание вложений СБИС.');
     }
 
     public function sendDocument(string $externalId): void
     {
-        $this->action($externalId, 'Отправить');
+        throw new ApiException(422, 'EDO_UNSIGNED_SEND_FORBIDDEN', 'Отправка без подтверждённой УКЭП запрещена.');
     }
 
-    /**
-     * @param array<string, mixed> $extra
-     */
-    private function action(string $externalId, string $action, array $extra = []): void
+    /** Неформализованный PDF остаётся PDF, но получает маршрут с утверждением. */
+    public static function nonFormalizedType(EdoDocumentType $type): string
     {
-        $prepared = $this->client->request('СБИС.ПодготовитьДействие', [
-            'Документ' => ['Идентификатор' => $externalId],
-            'Действие' => $action,
-        ]);
-
-        $this->client->request('СБИС.ВыполнитьДействие', [
-            'Документ'  => ['Идентификатор' => $externalId],
-            'Действие'  => $action,
-            'Параметры' => $prepared,
-            ...$extra,
-        ]);
+        return $type === EdoDocumentType::NonFormalized ? 'СчетИсх' : 'ДокОтгрИсх';
     }
 
     private function externalId(EdoStructuredRequest $request): string

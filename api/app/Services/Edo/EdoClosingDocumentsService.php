@@ -85,6 +85,10 @@ final class EdoClosingDocumentsService
 
         $edo = $this->record($request, $document, $sender, $receiver);
         $mock = (bool) config('edo.mock', true);
+        if ($edo->hasExternalId() && (!$edo->isDraft() || !empty(($edo->meta ?? [])['ukep']))) {
+            // Не перезаписывать файлы и CMS после подписания/начала отправки.
+            return 'skipped';
+        }
 
         try {
             $provider = $this->dispatcher->forOrganization($sender);
@@ -184,7 +188,7 @@ final class EdoClosingDocumentsService
             'external_id'   => $dto->externalId,
             'external_uuid' => $dto->externalUuid,
             'status'        => $dto->status,
-            'sent_at'       => now(),
+            'sent_at'       => $dto->status === EdoDocumentStatus::Draft ? null : now(),
             'meta'          => [
                 ...(is_array($edo->meta) ? $edo->meta : []),
                 'state' => 'written',
