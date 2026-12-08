@@ -67,10 +67,7 @@ final class SbisBilateralSigningTest extends TestCase
             $method = $request['method'];
             $this->calls[] = [$side, $method];
             if ($method === 'СБИС.ЗаписатьДокумент') {
-                $this->assertSame('sender-document', $request['params']['Документ']['Идентификатор']);
-                $this->assertNotSame('SimpleDoc', $request['params']['Документ']['Тип']);
-                $this->assertSame(base64_encode('current-file'), $request['params']['Документ']['Вложение'][0]['Файл']['ДвоичныеДанные']);
-                $this->legacy = false;
+                throw new \RuntimeException('Unexpected draft creation in bilateral signing suite');
             }
             if ($method === 'СБИС.ЗаписатьВложение' && $this->uploadAccepted) {
                 $this->signers[$side] = true;
@@ -136,17 +133,6 @@ final class SbisBilateralSigningTest extends TestCase
             ->assertJsonPath('attachments.0.content', base64_encode('current-file'));
         $this->execute($this->senderUser)->assertOk();
         $this->assertTrue($this->sent);
-    }
-
-    public function testLegacyUnsignedDraftIsUpgradedBeforePreparation(): void
-    {
-        $this->legacy = true;
-        $this->document->update(['sent_at' => now()]); // Старые версии ставили дату отправки при создании черновика.
-        $this->prepare($this->senderUser, self::SENDER_CERT)->assertOk();
-        $this->assertNull($this->document->fresh()->sent_at);
-        $this->assertSame('СБИС.ЗаписатьДокумент', $this->calls[1][1]);
-        $this->assertSame('СБИС.ПрочитатьДокумент', $this->calls[2][1]);
-        $this->assertFalse($this->sent);
     }
 
     public function testLegacySignedDraftIsNeverRewritten(): void

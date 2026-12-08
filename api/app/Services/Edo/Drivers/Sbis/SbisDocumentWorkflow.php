@@ -109,7 +109,10 @@ final class SbisDocumentWorkflow
         if ($this->completed($document, $read, $side)) {
             return ['alreadyCompleted' => true];
         }
-        $read = $this->upgradeUnsignedDraft($document, $read, $client, $side);
+        if ($side === self::SENDER && ($read['Тип'] ?? '') === 'SimpleDoc') {
+            $read = app(SbisDraftReplacement::class)->replace($document, $read, $client);
+            $documentId = $this->documentId($document, $side);
+        }
         $revisionId = SbisSigningResponse::revision($read);
         $stage = $this->signingStage($read, $side);
         if ($thumbprint !== null && $thumbprint !== '') {
@@ -580,62 +583,6 @@ final class SbisDocumentWorkflow
         }
 
         return $files;
-    }
-
-    /**
-     * SimpleDoc не имеет стандартного внешнего этапа утверждения. Исправляем
-     * только неподписанный, неотправленный черновик, сохраняя актуальные файлы.
-     */
-    private function upgradeUnsignedDraft(EdoDocument $document, array $read, SbisClient $client, string $side): array
-    {
-        if ($side !== self::SENDER || ($read['Тип'] ?? '') !== 'SimpleDoc') {
-            return $read;
-        }
-        $status = self::statusFromState((string) ($read['Состояние']['Название'] ?? ''), $side);
-        if ($status !== EdoDocumentStatus::Draft || !empty($this->meta($document)['ukep'])) {
-            throw new ApiException(422, 'EDO_ROUTE_NOT_READY', 'Маршрут старого документа не поддерживает подпись получателя. Создайте новый документ с двусторонним обменом.');
-        }
-        $rows = SbisSigningResponse::attachments($read, []);
-        if ($rows === []) {
-            throw new ApiException(422, 'EDO_NOTHING_TO_SIGN', 'В черновике СБИС нет вложений. Сформируйте документ заново.');
-        }
-        $files = [];
-        foreach ($rows as $id => $row) {
-            if (!empty($row['Подпись'])) {
-                throw new ApiException(422, 'EDO_DRAFT_ALREADY_SIGNED', 'Черновик уже содержит подписи. Автоматическая смена маршрута запрещена.');
-            }
-            $file = $row['Файл'] ?? [];
-            $content = (string) ($file['ДвоичныеДанные'] ?? '');
-            if ($content === '' && !empty($file['Ссылка'])) {
-                $content = $client->downloadBase64($file['Ссылка']);
-            }
-            if ($content === '' || base64_decode($content, true) === false) {
-                throw new ApiException(422, 'EDO_ATTACHMENT_CONTENT_MISSING', 'Не удалось сохранить все вложения черновика СБИС.');
-            }
-            $files[] = ['Идентификатор' => $id, 'Файл' => [
-                'Имя' => $file['Имя'] ?? $row['Название'] ?? $id, 'ДвоичныеДанные' => $content,
-            ]];
-        }
-        $type = SbisProvider::nonFormalizedType($document->document_type);
-        $client->request('СБИС.ЗаписатьДокумент', ['Документ' => [
-            'Идентификатор' => $document->external_id, 'Тип' => $type,
-            'Дата' => $read['Дата'] ?? $document->document_date->format('d.m.Y'),
-            'Номер' => $read['Номер'] ?? $document->number,
-            'Примечание' => $read['Примечание'] ?? '',
-            'НашаОрганизация' => array_intersect_key($read['НашаОрганизация'] ?? [], array_flip(['СвЮЛ', 'СвФЛ'])),
-            'Контрагент' => array_intersect_key($read['Контрагент'] ?? [], array_flip(['СвЮЛ', 'СвФЛ', 'Идентификатор'])),
-            'Вложение' => $files,
-        ]]);
-        $read = SbisSigningResponse::document($client->readDocument((string) $document->external_id));
-        if (($read['Тип'] ?? '') !== $type) {
-            throw new ApiException(422, 'EDO_ROUTE_NOT_READY', 'СБИС не подтвердил маршрут двустороннего обмена. Документ не отправлен.');
-        }
-        $document->forceFill(['sent_at' => null])->save();
-        Log::channel('edo')->info('SBIS: исправлен маршрут неподписанного черновика', [
-            'document_id' => $document->external_id, 'type' => $type,
-        ]);
-
-        return $read;
     }
 
     /** Требование AUTOREMHUB сильнее необязательной подписи по регламенту. */
