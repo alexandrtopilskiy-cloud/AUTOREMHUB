@@ -1,0 +1,159 @@
+/* STO.AUTOREMHUB silver workspace adapted for the marketplace's three-panel UI.
+   Keep this after styles.css so existing layout and role-specific views stay intact. */
+:root {
+  --brand-navy: #454b55;
+  --brand-navy-dark: #292d34;
+  --brand-orange: #606774;
+  --brand-orange-dark: #353a43;
+  --brand-orange-soft: #e2e4e8;
+  --brand-teal: #606774;
+  --brand-teal-dark: #454b55;
+  --brand-teal-soft: #edeff1;
+  --ink: #1c1f24;
+  --muted: #626973;
+  --line: #dde0e4;
+  --soft: #f6f7f8;
+  --blue-dark: #353a43;
+  --blue-light: #b6bbc3;
+  --blue-focus: #818894;
+  font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  background: #e5e8ec;
+}
+
+body { background: #e5e8ec; }
+button, input, select, textarea { border-radius: 8px; }
+button:focus-visible, [tabindex]:focus-visible, input:focus-visible,
+select:focus-visible, textarea:focus-visible {
+  outline: 2px solid #606774;
+  outline-offset: 2px;
+}
+input, select, textarea {
+  border-color: #c8cbd0;
+  background: #fffffff5;
+  box-shadow: inset 0 1px 2px #232b380c;
+}
+input:disabled, select:disabled, textarea:disabled { background: #edeff1; color: #535962; }
+input:focus, select:focus, textarea:focus { border-color: #818894; outline-color: #b6bbc3; }
+button:not(.primary-btn):not(.danger-btn):hover:not(:disabled) { border-color: #b6bbc3; }
+.primary-btn, .login-submit {
+  background: linear-gradient(163deg, #626871, #343941);
+  border-color: #454b55;
+  box-shadow: inset 0 1px 0 #ffffff46, 0 2px 4px #232b3830;
+}
+.primary-btn:hover:not(:disabled), .login-submit:hover:not(:disabled) {
+  background: linear-gradient(163deg, #515760, #272c33);
+}
+.ghost-btn:hover:not(:disabled), .logout-btn:hover:not(:disabled) { background: #f6f7f8; }
+
+.app-shell, .login-page {
+  background:
+    linear-gradient(132deg, #fff9, transparent 38%, #fff8 68%, transparent),
+    repeating-linear-gradient(138deg, #fff3 0 1px, transparent 1px 5px),
+    linear-gradient(114deg, #dce0e4, #eff0f2 54%, #d2d6dc);
+}
+.topbar {
+  background: linear-gradient(145deg, #fffffff0, #e1e4e9e8 65%, #f2f3f5f2);
+  border-bottom: 1px solid #fff;
+  box-shadow: inset 0 1px 0 #fff, 0 2px 6px #272e381a;
+}
+.brand-context { border-color: #c8cbd0; }
+.app-version { color: #626973; }
+.role-badge {
+  color: #353a43;
+  border-color: #d3d6db;
+  background: #ffffffa6;
+  border-radius: 8px;
+}
+.avatar {
+  background: linear-gradient(163deg, #626871, #343941);
+  box-shadow: inset 0 1px 0 #ffffff46;
+}
+.logout-btn { color: #353a43; border-color: #c8cbd0; }
+
+.workspace { background: transparent; }
+.area {
+  background: linear-gradient(150deg, #fff, #f8f9fa);
+  box-shadow: inset 0 1px 0 #fff, 0 2px 6px #232b3810;
+}
+.menu-area {
+  background: linear-gradient(145deg, #fffffff0, #e1e4e9e8 65%, #f2f3f5f2);
+  border-right: 1px solid #fff;
+}
+.area-head {
+  background: linear-gradient(155deg, #f8f9fb, #dfe2e7);
+  border-color: #c8cbd0;
+}
+.area-scroll { scrollbar-color: #9198a2 transparent; }
+.nav-caption { color: #626973; }
+.nav-item { color: #41464e; border-radius: 8px; }
+.nav-item > span { color: #626973; }
+.nav-item:hover { background: #ffffffa6; }
+.nav-item.active {
+  color: #fff;
+  background: linear-gradient(163deg, #626871, #343941);
+  box-shadow: inset 0 1px 0 #ffffff46, 0 2px 4px #232b3830;
+}
+.nav-item.active > span { color: #fff; }
+.nav-item.active b { background: #ffffff30; color: #fff; }
+.notification-caption b { background: #454b55; }
+.notification-item { color: #41464e; }
+.notification-item:hover { background: #ffffffa6; }
+.notification-item.unread { border-color: #d3d6db; background: #ffffffb8; }
+.notification-item small, .notification-item time { color: #626973; }
+.menu-info { border-color: #c8cbd0; }
+
+/* Popovers are teleported to the document body. */
+.catalog-popup, .reference-options, .reference-picker-options,
+.search-results {
+  border: 1px solid #fff;
+  border-radius: 12px;
+  background: #f4f5f7ef;
+  box-shadow: 0 8px 26px #232b382b;
+}
+@supports (backdrop-filter: blur(1px)) {
+  .catalog-popup, .reference-options, .reference-picker-options {
+    backdrop-filter: blur(16px);
+  }
+}
+.catalog-popup-item:hover, .reference-options > button:hover,
+.reference-picker-options button:hover, .search-results button:hover { background: #ffffffa6; }
+
+.virtual-tabs { background: linear-gradient(155deg, #f8f9fb, #dfe2e7); }
+.virtual-tab { border-color: #c8cbd0; }
+.virtual-tab.active {
+  background: #fff;
+  border-top-color: #454b55;
+}
+.virtual-tab.active > button { color: #292d34; }
+.tab-close:hover { background: #e2e4e8; }
+.count { background: #e2e4e8; color: #535962; border-radius: 8px; }
+.registry th, .excel-grid th, .table-wrap th {
+  background: linear-gradient(155deg, #f8f9fb, #dfe2e7);
+  color: #535962;
+}
+.registry td { border-bottom-color: #dde0e4; }
+.registry tbody tr:hover { background: #f6f7f8; }
+.registry tbody tr.selected { background: #edeff1; box-shadow: inset 3px 0 #606774; }
+.registry small { color: #626973; }
+.table-wrap, .excel-grid-wrap { border-radius: 10px; }
+.stepper li { background: #d3d6db; }
+.section-title > span { border-color: #c8cbd0; background: #f6f7f8; }
+.subtabs .active { color: #353a43; border-color: #454b55; }
+.invoice-summary, .previous-mileage-info { background: #f6f7f8; border-color: #dde0e4; }
+
+.login-intro {
+  background:
+    radial-gradient(circle at 88% 14%, #ffffff66 0 7%, transparent 7.2%),
+    radial-gradient(circle at 76% 76%, #ffffff66 0 15%, transparent 15.2%),
+    linear-gradient(145deg, #dce0e4, #eff0f2 62%, #d2d6dc);
+}
+.login-side { background: #ffffff80; }
+.login-card, .brand-login {
+  background: linear-gradient(150deg, #fff, #f8f9fa);
+  border-color: #fff;
+  box-shadow: 0 0 0 1px #232b3814, 0 8px 26px #232b381a;
+}
+@media print {
+  .app-shell, .area, .topbar, .menu-area, .area-head,
+  .login-page, .login-card, .registry th { background: #fff; box-shadow: none; }
+}

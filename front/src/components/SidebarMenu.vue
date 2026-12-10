@@ -371,7 +371,7 @@ export default {
 }
 
 .nav-group.open {
-  background: #dbe7f7;
+  background: #ffffffa6;
 }
 
 .catalog-popup {
@@ -382,10 +382,14 @@ export default {
   gap: 2px;
   padding: 6px;
   overflow-y: auto;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 10px 28px rgba(18, 34, 56, 0.18);
+  background: #f4f5f7ef;
+  border: 1px solid #fff;
+  border-radius: 12px;
+  box-shadow: 0 8px 26px #232b382b;
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  .catalog-popup { backdrop-filter: blur(16px); }
 }
 
 .catalog-popup-caption {
@@ -394,14 +398,14 @@ export default {
   font-weight: 700;
   letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: #6e7c8e;
+  color: #626973;
 }
 
 .catalog-popup-subcaption {
   padding: 8px 10px 2px;
   font-size: 11px;
   font-weight: 650;
-  color: #8a97a8;
+  color: #9198a2;
   border-top: 1px solid var(--line);
   margin-top: 4px;
 }
@@ -413,7 +417,7 @@ export default {
   border: 0;
   border-radius: 6px;
   padding: 10px;
-  color: #32455d;
+  color: #41464e;
   font-size: 14px;
   line-height: 1.4;
   cursor: pointer;
@@ -421,14 +425,14 @@ export default {
 
 .catalog-popup-item:hover,
 .catalog-popup-item:focus-visible {
-  background: #dbe7f7;
+  background: #ffffffa6;
   outline: none;
 }
 
 .catalog-popup-item.active {
-  background: var(--brand-teal-soft);
-  color: var(--brand-navy);
+  background: linear-gradient(163deg, #626871, #343941);
+  color: #fff;
   font-weight: 650;
-  box-shadow: inset 3px 0 var(--brand-teal);
+  box-shadow: inset 0 1px 0 #ffffff46, 0 2px 4px #232b3830;
 }
 </style>
