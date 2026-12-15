@@ -30,6 +30,7 @@ final class UserDirectoryService
         'catalogs.people',
         'catalogs.manage',
         'users.manage',
+        'integrations.manage',
     ];
 
     public function __construct(
@@ -403,6 +404,7 @@ final class UserDirectoryService
             'catalogs.people'   => 'Контактные лица и водители',
             'catalogs.manage'   => 'Редактирование справочников УК',
             'users.manage'      => 'Редактирование пользователей',
+            'integrations.manage' => 'Управление подключением STO.ARH',
         ];
 
         return collect(self::ACCESS_RIGHTS)

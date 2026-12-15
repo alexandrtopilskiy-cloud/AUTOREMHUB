@@ -1,0 +1,113 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Feature\Services;
+
+use App\Models\Organization;
+use App\Models\StoIntegration;
+use App\Models\Tenant;
+use App\Services\StoIntegrationService;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+final class StoRevocationServiceTest extends TestCase
+{
+    use DatabaseTransactions;
+
+    private function connection(string $token): StoIntegration
+    {
+        $tenant = Tenant::query()->create(['name' => 'Test tenant']);
+        $org = Organization::query()->create([
+            'tenant_id' => $tenant->id, 'kind' => 'station', 'name' => 'Test STO',
+        ]);
+        $row = new StoIntegration();
+        $row->forceFill([
+            'tenant_id' => $tenant->id, 'organization_id' => $org->id,
+            'connection_id' => (string) Str::uuid(),
+            'incoming_token_hash' => hash('sha256', $token),
+            'outgoing_token' => str_repeat('z', 43), 'active' => true,
+        ])->save();
+        return $row;
+    }
+
+    public function test_remote_revocation_is_terminal_and_idempotent(): void
+    {
+        $token = str_repeat('a', 43);
+        $row = $this->connection($token);
+        $service = app(StoIntegrationService::class);
+        $this->assertNotNull($service->authenticate($token));
+        $this->assertSame(['connectionId' => $row->connection_id, 'state' => 'revoked'],
+            $service->receiveRevocation($row->connection_id, $token));
+        $first = $row->refresh()->revoked_at;
+        $this->assertNotNull($first);
+        $this->assertFalse($row->active);
+        $this->travel(1)->minutes();
+        $service->receiveRevocation($row->connection_id, $token);
+        $this->assertEquals($first, $row->refresh()->revoked_at);
+        $this->assertNull($service->authenticate($token));
+        $this->assertDatabaseMissing('sto_revocation_outbox', ['connection_id' => $row->connection_id]);
+    }
+
+    public function test_wrong_connection_token_does_not_revoke_other_tenant(): void
+    {
+        $a = $this->connection(str_repeat('a', 43));
+        $b = $this->connection(str_repeat('b', 43));
+        $service = app(StoIntegrationService::class);
+        $this->assertNull($service->receiveRevocation($b->connection_id, str_repeat('a', 43)));
+        $this->assertTrue($b->refresh()->active);
+        $service->receiveRevocation($a->connection_id, str_repeat('a', 43));
+        $this->assertTrue($b->refresh()->active);
+    }
+
+    public function test_local_revocation_creates_one_outbox_event(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        $service = app(StoIntegrationService::class);
+        $service->revoke($user);
+        $first = $row->refresh()->revoked_at;
+        $this->assertNotNull($first);
+        $this->assertFalse($row->active);
+        $this->travel(1)->minutes();
+        $service->revoke($user);
+        $this->assertEquals($first, $row->refresh()->revoked_at);
+        $this->assertSame(1, DB::table('sto_revocation_outbox')
+            ->where('connection_id', $row->connection_id)->count());
+    }
+
+    public function test_delivery_retries_and_requires_matching_acknowledgement(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $row->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        DB::table('sto_revocation_outbox')->insert([
+            'connection_id' => $row->connection_id, 'next_attempt_at' => now(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        Http::preventStrayRequests();
+        Http::fake(['https://sto.autoremhub.ru/*' => Http::sequence()
+            ->push(['error' => 'unavailable'], 503)
+            ->push(['connectionId' => (string) Str::uuid(), 'state' => 'revoked'], 200)
+            ->push(['connectionId' => $row->connection_id, 'state' => 'revoked'], 200)]);
+        $query = fn () => DB::table('sto_revocation_outbox')->where('connection_id', $row->connection_id);
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            $query()->update(['next_attempt_at' => now()]);
+            $this->artisan('sto:deliver-revocations')->assertSuccessful();
+            $event = $query()->first();
+            $this->assertSame($attempt, (int) $event->attempts);
+            if ($attempt < 3) $this->assertNull($event->delivered_at);
+        }
+        $this->assertNotNull($query()->first()->delivered_at);
+    }
+}
