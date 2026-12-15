@@ -61,6 +61,9 @@ Route::post('/login', [AuthController::class, 'login'])
 |--------------------------------------------------------------------------
 */
 
+Route::post('/integrations/v1/connections/{connectionId}/revoke', [\App\Http\Controllers\StoIntegrationController::class, 'receiveRevocation'])
+    ->whereUuid('connectionId')->middleware('throttle:60,1');
+
 Route::get('/integrations/v1/ping', [\App\Http\Controllers\StoIntegrationController::class, 'ping'])
     ->middleware(['throttle:60,1', \App\Http\Middleware\AuthenticateStoIntegration::class]);
 
