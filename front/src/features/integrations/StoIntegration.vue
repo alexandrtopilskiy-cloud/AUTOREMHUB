@@ -8,6 +8,7 @@ const busy = ref(false);
 const error = ref("");
 const checkResult = ref(null);
 const labels = { unconnected: "Не подключено", pending: "Ожидает подтверждения", active: "Подключено", revoked: "Отключено" };
+const syncLabels = { received: "Отзыв получен от второго сервера", delivered: "Отзыв подтверждён вторым сервером", failed: "Ошибка доставки отзыва. Обратитесь к администратору.", pending: "Ожидает доставки отзыва" };
 const path = "/settings/sto-integration";
 async function check() {
     busy.value = true; checkResult.value = null; error.value = "";
@@ -65,6 +66,7 @@ onMounted(refresh);
         <p v-if="state?.state === 'revoked'">Доступ отключён локально. Повторное подключение пока недоступно.</p>
         <button v-if="state?.state === 'active'" type="button" :disabled="busy" @click="check">Проверить связь</button>
         <p v-if="checkResult" role="status">{{ checkResult.reachable ? "Связь подтверждена" : "Связь не подтверждена" }} · {{ new Date(checkResult.checkedAt).toLocaleString("ru-RU") }}</p>
+        <p v-if="state?.revocationSync">{{ syncLabels[state.revocationSync] }}</p>
         <p v-if="error" role="alert">{{ error }}</p>
     </section>
 </template>
