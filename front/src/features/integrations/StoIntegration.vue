@@ -74,7 +74,7 @@ onMounted(refresh);
             <input id="sto-pairing-code" v-model="code" type="password" autocomplete="off" maxlength="43" required :disabled="busy" />
             <button type="submit" :disabled="busy">Подключить STO.ARH</button>
         </form>
-        <button v-if="state && ['pending', 'cancelling'].includes(state.state)" type="button" :disabled="busy" @click="cancel">Отменить попытку подключения</button>
+        <button v-if="state?.canCancel" type="button" :disabled="busy" @click="cancel">Отменить попытку подключения</button>
         <button type="button" :disabled="busy" @click="refresh">Обновить статус</button>
         <button v-if="state && ['active', 'pending'].includes(state.state)" type="button" :disabled="busy" @click="revoke">Отключить интеграцию</button>
         <p v-if="state?.state === 'revoked'">Доступ отключён локально. Повторное подключение пока недоступно.</p>
