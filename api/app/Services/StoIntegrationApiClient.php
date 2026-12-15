@@ -1,0 +1,58 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Http;
+use RuntimeException;
+
+final class StoIntegrationApiClient
+{
+    private function client(string $token): PendingRequest
+    {
+        return Http::baseUrl('https://sto.autoremhub.ru/api/integrations/v1')
+            ->acceptJson()->asJson()->withToken($token)
+            ->connectTimeout(5)->timeout(15)->withOptions(['allow_redirects' => false]);
+    }
+
+    public function exchange(string $code, string $connectionId, string $organizationId, string $incomingToken): array
+    {
+        $bootstrap = config('sto_integration.bootstrap_token');
+        if (!is_string($bootstrap) || strlen($bootstrap) < 43) {
+            throw new RuntimeException('STO integration is not configured.');
+        }
+
+        $response = $this->client($bootstrap)->post('pairing/exchange', [
+            'code' => $code,
+            'connectionId' => $connectionId,
+            'remoteOrganizationId' => $organizationId,
+            'outgoingToken' => $incomingToken,
+        ]);
+        $data = $response->json();
+        if (!$response->successful() || !is_array($data)
+            || ($data['connectionId'] ?? null) !== $connectionId
+            || !is_string($data['companyId'] ?? null) || $data['companyId'] === ''
+            || !is_string($data['incomingToken'] ?? null)
+            || !preg_match('/^[A-Za-z0-9_-]{43}$/D', $data['incomingToken'])) {
+            throw new RuntimeException('STO pairing exchange failed.');
+        }
+        return $data;
+    }
+
+    public function confirm(string $connectionId, string $token): void
+    {
+        $response = $this->client($token)->post('pairing/confirm', ['connectionId' => $connectionId]);
+        if (!$response->successful() || $response->json('active') !== true) {
+            throw new RuntimeException('STO pairing confirmation failed.');
+        }
+    }
+
+    public function ping(string $connectionId, string $token): bool
+    {
+        $response = $this->client($token)->get('ping');
+        return $response->successful() && $response->json('active') === true
+            && $response->json('connectionId') === $connectionId;
+    }
+}
