@@ -87,6 +87,30 @@ final class StoRevocationServiceTest extends TestCase
             ->where('connection_id', $row->connection_id)->count());
     }
 
+    public function test_settings_status_and_revocation_are_scoped_to_organization(): void
+    {
+        $a = $this->connection(str_repeat('a', 43));
+        $b = $this->connection(str_repeat('b', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $a->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+            'access_rights' => ['integrations.manage'],
+        ]);
+        $service = app(StoIntegrationService::class);
+        $this->assertSame($a->connection_id, $service->current($user)['connectionId']);
+        $this->assertSame('pending', $service->revoke($user)['revocationSync']);
+        $this->assertTrue($b->refresh()->active);
+        $this->assertDatabaseMissing('sto_revocation_outbox', ['connection_id' => $b->connection_id]);
+        DB::table('sto_revocation_outbox')->where('connection_id', $a->connection_id)->update(['failed_at' => now()]);
+        $this->assertSame('failed', $service->current($user)['revocationSync']);
+        DB::table('sto_revocation_outbox')->where('connection_id', $a->connection_id)->update(['failed_at' => null, 'delivered_at' => now()]);
+        $this->assertSame('delivered', $service->current($user)['revocationSync']);
+    }
+
     public function test_settings_actions_reject_station_without_integration_permission(): void
     {
         $row = $this->connection(str_repeat('a', 43));
