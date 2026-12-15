@@ -107,7 +107,16 @@ final class StoIntegrationService
         $row = DB::transaction(function () use ($user): StoIntegration {
             $row = StoIntegration::query()->where('organization_id', $user->organization_id)
                 ->where('tenant_id', $user->tenantId())->lockForUpdate()->firstOrFail();
+            $wasRevoked = $row->revoked_at !== null;
             $row->forceFill(['active' => false, 'revoked_at' => $row->revoked_at ?? now()])->save();
+            if (!$wasRevoked) {
+                DB::table('sto_revocation_outbox')->insertOrIgnore([
+                    'connection_id' => $row->connection_id,
+                    'next_attempt_at' => now(),
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            }
             return $row;
         });
         return $this->status($row);
