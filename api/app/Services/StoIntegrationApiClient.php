@@ -54,7 +54,7 @@ final class StoIntegrationApiClient
         return $data;
     }
 
-    public function cancel(string $connectionId, string $organizationId): void
+    public function cancel(string $connectionId, string $organizationId): string
     {
         $bootstrap = config('sto_integration.bootstrap_token');
         if (!is_string($bootstrap) || strlen($bootstrap) < 43) {
@@ -66,9 +66,10 @@ final class StoIntegrationApiClient
         ]);
         if (!$response->successful() || $response->json('connectionId') !== $connectionId
             || $response->json('remoteOrganizationId') !== $organizationId
-            || $response->json('state') !== 'cancelled') {
+            || !in_array($response->json('state'), ['cancelled', 'registered'], true)) {
             throw new RuntimeException('STO cancellation not confirmed.');
         }
+        return $response->json('state');
     }
 
     public function confirm(string $connectionId, string $token): void
