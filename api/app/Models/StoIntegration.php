@@ -20,6 +20,7 @@ final class StoIntegration extends Model
             'pending_incoming_token' => 'encrypted',
             'active' => 'boolean',
             'revoked_at' => 'immutable_datetime',
+        'cancelling_at' => 'immutable_datetime',
         ];
     }
 
