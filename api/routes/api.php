@@ -67,6 +67,9 @@ Route::get('/integrations/v1/ping', [\App\Http\Controllers\StoIntegrationControl
 Route::middleware(['auth:sanctum', 'throttle:api'])->group(function (): void {
     Route::post('/settings/sto-integration/connect', [\App\Http\Controllers\StoIntegrationController::class, 'connect'])
         ->middleware('throttle:5,1');
+    Route::get('/settings/sto-integration', [\App\Http\Controllers\StoIntegrationController::class, 'current']);
+    Route::post('/settings/sto-integration/revoke', [\App\Http\Controllers\StoIntegrationController::class, 'revoke'])
+        ->middleware('throttle:5,1');
     /* ─── Сессия ─── */
 
     Route::get('/session', [AuthController::class, 'session'])->name('auth.session');
