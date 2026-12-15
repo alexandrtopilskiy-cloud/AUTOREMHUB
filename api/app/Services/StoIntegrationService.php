@@ -58,7 +58,7 @@ final class StoIntegrationService
                 (string) $row->organization_id, $row->pending_incoming_token);
             DB::transaction(function () use ($row, $result): void {
                 $current = StoIntegration::query()->lockForUpdate()->findOrFail($row->id);
-                abort_if($current->revoked_at !== null || $current->connection_id !== $row->connection_id, 409);
+                abort_if($current->connection_id !== $row->connection_id, 409);
                 if ($current->outgoing_token !== null) {
                     abort_unless($current->remote_company_id === $result['companyId']
                         && hash_equals($current->outgoing_token, $result['incomingToken']), 409);
@@ -69,9 +69,15 @@ final class StoIntegrationService
                     'outgoing_token' => $result['incomingToken'],
                     'pending_incoming_token' => null,
                 ])->save();
+                if ($current->revoked_at !== null) {
+                    DB::table('sto_revocation_outbox')->where('connection_id', $current->connection_id)
+                        ->whereNull('delivered_at')->update(['failed_at' => null, 'next_attempt_at' => now(),
+                            'attempts' => 0, 'last_error_code' => null, 'updated_at' => now()]);
+                }
             });
             $row->refresh();
         }
+        abort_if($row->revoked_at !== null, 409);
         $this->client->confirm($row->connection_id, $row->outgoing_token);
         if (!$this->client->ping($row->connection_id, $row->outgoing_token)) {
             throw new RuntimeException('STO connection verification failed.');
