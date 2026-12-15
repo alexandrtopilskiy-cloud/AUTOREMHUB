@@ -87,6 +87,33 @@ final class StoRevocationServiceTest extends TestCase
             ->where('connection_id', $row->connection_id)->count());
     }
 
+    public function test_live_check_requires_matching_peer_and_preserves_local_state(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        Http::preventStrayRequests();
+        Http::fake(['https://sto.autoremhub.ru/*' => Http::sequence()
+            ->push(['connectionId' => $row->connection_id, 'active' => true])
+            ->push(['connectionId' => (string) Str::uuid(), 'active' => true])
+            ->push([], 503)]);
+        $service = app(StoIntegrationService::class);
+        $this->assertTrue($service->check($user)['reachable']);
+        $this->assertFalse($service->check($user)['reachable']);
+        $this->assertFalse($service->check($user)['reachable']);
+        $this->assertTrue($row->refresh()->active);
+        $row->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        $this->assertFalse($service->check($user)['reachable']);
+        Http::assertSentCount(3);
+    }
+
     public function test_delivery_retries_and_requires_matching_acknowledgement(): void
     {
         $row = $this->connection(str_repeat('a', 43));
