@@ -10,9 +10,22 @@ use RuntimeException;
 
 final class StoIntegrationApiClient
 {
+    public static function baseUrl(): string
+    {
+        $url = rtrim((string) config('sto_integration.base_url'), '/');
+        $parts = parse_url($url);
+        if (!$parts || ($parts['scheme'] ?? '') !== 'https' || empty($parts['host'])
+            || isset($parts['user'], $parts['pass']) || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['query']) || isset($parts['fragment'])
+            || ($parts['path'] ?? '') !== '/api/integrations/v1') {
+            throw new RuntimeException('Invalid STO integration base URL.');
+        }
+        return $url;
+    }
+
     private function client(string $token): PendingRequest
     {
-        return Http::baseUrl('https://sto.autoremhub.ru/api/integrations/v1')
+        return Http::baseUrl(self::baseUrl())
             ->acceptJson()->asJson()->withToken($token)
             ->connectTimeout(5)->timeout(15)->withOptions(['allow_redirects' => false]);
     }
