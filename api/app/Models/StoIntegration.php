@@ -11,12 +11,13 @@ final class StoIntegration extends Model
 {
     protected $guarded = ['*'];
 
-    protected $hidden = ['incoming_token_hash', 'outgoing_token'];
+    protected $hidden = ['incoming_token_hash', 'outgoing_token', 'pending_incoming_token', 'pairing_code_hash'];
 
     protected function casts(): array
     {
         return [
             'outgoing_token' => 'encrypted',
+            'pending_incoming_token' => 'encrypted',
             'active' => 'boolean',
             'revoked_at' => 'immutable_datetime',
         ];
