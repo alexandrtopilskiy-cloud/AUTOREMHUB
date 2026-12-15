@@ -26,6 +26,7 @@ import EdoDocuments from "./components/edo/EdoDocuments.vue";
 import RegistryTable from "./components/RegistryTable.vue";
 import WorkspaceTabs from "./components/WorkspaceTabs.vue";
 import WorkspaceAlerts from "./components/WorkspaceAlerts.vue";
+import StoIntegration from "./features/integrations/StoIntegration.vue";
 import WarehouseSettings from "./features/warehouse/WarehouseSettings.vue";
 import StockDocumentList from "./features/warehouse/StockDocumentList.vue";
 import StockDocumentEditor from "./features/warehouse/StockDocumentEditor.vue";
@@ -95,6 +96,7 @@ export default {
         WorkspaceTabs,
         WorkspaceAlerts,
         WarehouseSettings,
+        StoIntegration,
         StockDocumentList,
         StockDocumentEditor,
         StockBalanceReport,
@@ -262,7 +264,7 @@ export default {
                     key: "settings",
                     title: "Настройки",
                     icon: "⚙",
-                    items: [{ key: "warehouseSettings", label: "Складской учёт" }],
+                    items: [{ key: "warehouseSettings", label: "Складской учёт" }, ...(this.user?.role === "station" && this.user?.accessRights?.includes("integrations.manage") ? [{ key: "stoIntegration", label: "Интеграция STO.ARH" }] : [])],
                 });
             }
             if (this.user?.role === "manager" && this.user?.permissions?.canUseDeveloperTools) {
@@ -1509,6 +1511,7 @@ export default {
             if (key === "stockReceipts") return this.openStockList("receipt");
             if (key === "stockSales") return this.openStockList("sale");
             if (key === "stockBalance") return this.openSimpleTab("stock-balance", "Остатки на складе", key);
+            if (key === "stoIntegration") return this.openSimpleTab("sto-integration", "Интеграция STO.ARH", key);
             if (key === "warehouseSettings") return this.openSimpleTab("warehouse-settings", "Складской учёт", key);
             if (key === "developerDeleteRequests") return this.openSimpleTab("developer-delete-requests", "Удаление ЗР", key);
             if (key === "developerDeleteStock") return this.openSimpleTab("developer-delete-stock", "Удаление Приходов и Реализаций", key);
@@ -2580,6 +2583,7 @@ export default {
                             v-else-if="active?.kind === 'edo'"
                             @open-request="openRequestById"
                         />
+                        <StoIntegration v-else-if="active?.kind === 'sto-integration' && user?.role === 'station' && user?.accessRights?.includes('integrations.manage')" />
                         <WarehouseSettings
                             v-else-if="active?.kind === 'warehouse-settings'"
                             @notify="notify"
