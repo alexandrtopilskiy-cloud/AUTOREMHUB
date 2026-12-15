@@ -8,7 +8,7 @@ const busy = ref(false);
 const error = ref("");
 const checkResult = ref(null);
 const labels = { unconnected: "Не подключено", pending: "Ожидает подтверждения", active: "Подключено", revoked: "Отключено" };
-const syncLabels = { received: "Отзыв получен от второго сервера", delivered: "Отзыв подтверждён вторым сервером", failed: "Ошибка доставки отзыва. Обратитесь к администратору.", pending: "Ожидает доставки отзыва" };
+const syncLabels = { unknown: "Нет записи о локальной доставке отзыва", delivered: "Отзыв подтверждён вторым сервером", failed: "Ошибка доставки отзыва. Обратитесь к администратору.", pending: "Ожидает доставки отзыва" };
 const path = "/settings/sto-integration";
 async function check() {
     busy.value = true; checkResult.value = null; error.value = "";
