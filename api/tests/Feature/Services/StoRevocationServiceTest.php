@@ -219,4 +219,32 @@ final class StoRevocationServiceTest extends TestCase
         $this->assertTrue($other->refresh()->active);
         Http::assertSentCount(4);
     }
+    public function test_cancellation_rejects_active_revoked_and_exchanged_connections(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id, 'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station', 'role' => 'station', 'password' => 'test-password-long', 'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        Http::fake();
+        $service = app(StoIntegrationService::class);
+        foreach ([
+            ['active' => true, 'revoked_at' => null, 'outgoing_token' => str_repeat('z', 43)],
+            ['active' => false, 'revoked_at' => null, 'outgoing_token' => str_repeat('z', 43)],
+            ['active' => false, 'revoked_at' => now(), 'outgoing_token' => null],
+        ] as $state) {
+            $row->forceFill($state)->save();
+            $this->assertFalse($service->current($user)['canCancel']);
+            try {
+                $service->cancel($user);
+                $this->fail('Protected connection was cancelled');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertSame(409, $e->getStatusCode());
+            }
+            $this->assertNull($row->refresh()->cancelling_at);
+        }
+        Http::assertNothingSent();
+        $this->assertDatabaseHas('sto_integrations', ['id' => $row->id]);
+    }
 }
