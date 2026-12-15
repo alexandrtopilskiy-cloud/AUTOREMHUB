@@ -27,6 +27,12 @@ final class StoIntegrationService
     {
         $this->authorize($user);
         abort_unless(preg_match('/^[A-Za-z0-9_-]{43}$/D', $code), 422);
+        // Validate local configuration before persisting a new pending pairing.
+        StoIntegrationApiClient::baseUrl();
+        $bootstrap = config('sto_integration.bootstrap_token');
+        if (!is_string($bootstrap) || strlen($bootstrap) < 43) {
+            throw new RuntimeException('STO integration is not configured.');
+        }
         $row = DB::transaction(function () use ($user, $code): StoIntegration {
             $org = Organization::query()->lockForUpdate()->findOrFail($user->organization_id);
             abort_unless($org->kind === OrganizationKind::Station, 403);
