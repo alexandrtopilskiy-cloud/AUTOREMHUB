@@ -125,7 +125,7 @@ final class StoRevocationServiceTest extends TestCase
         ]);
         Http::fake();
         $service = app(StoIntegrationService::class);
-        foreach (['current', 'check', 'revoke', 'connect'] as $action) {
+        foreach (['current', 'check', 'revoke', 'connect', 'cancel'] as $action) {
             try {
                 $action === 'connect' ? $service->connect($user, str_repeat('b', 43)) : $service->$action($user);
                 $this->fail('Unauthorized action: '.$action);
@@ -186,5 +186,37 @@ final class StoRevocationServiceTest extends TestCase
             if ($attempt < 3) $this->assertNull($event->delivered_at);
         }
         $this->assertNotNull($query()->first()->delivered_at);
+    }
+    public function test_cancellation_retries_and_requires_exact_acknowledgement(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $other = $this->connection(str_repeat('b', 43));
+        $row->forceFill(['active' => false, 'outgoing_token' => null])->save();
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id, 'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station', 'role' => 'station', 'password' => 'test-password-long', 'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        config(['sto_integration.bootstrap_token' => str_repeat('s', 64)]);
+        $ack = ['connectionId' => $row->connection_id, 'remoteOrganizationId' => (string) $row->organization_id, 'state' => 'cancelled'];
+        Http::preventStrayRequests();
+        Http::fake(['https://sto.autoremhub.ru/*' => Http::sequence()->push([], 503)
+            ->push(array_merge($ack, ['remoteOrganizationId' => '0']))
+            ->push(array_merge($ack, ['state' => 'registered']))
+            ->push($ack)]);
+        $service = app(StoIntegrationService::class);
+        for ($i = 0; $i < 2; $i++) {
+            try {
+                $service->cancel($user);
+                $this->fail('Invalid acknowledgement accepted');
+            } catch (\RuntimeException $e) {
+                $this->assertSame('cancelling', $service->current($user)['state']);
+            }
+        }
+        $this->assertSame('pending', $service->cancel($user)['state']);
+        $this->assertSame('unconnected', $service->cancel($user)['state']);
+        $this->assertDatabaseMissing('sto_integrations', ['id' => $row->id]);
+        $this->assertTrue($other->refresh()->active);
+        Http::assertSentCount(4);
     }
 }
