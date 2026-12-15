@@ -14,9 +14,11 @@ return new class extends Migration {
             $table->unsignedBigInteger('tenant_id');
             $table->unsignedBigInteger('organization_id')->unique();
             $table->uuid('connection_id')->unique();
-            $table->string('remote_company_id', 191)->unique();
+            $table->string('remote_company_id', 191)->nullable()->unique();
             $table->string('incoming_token_hash', 64)->unique();
-            $table->text('outgoing_token');
+            $table->text('outgoing_token')->nullable();
+            $table->text('pending_incoming_token')->nullable();
+            $table->string('pairing_code_hash', 64)->nullable();
             $table->boolean('active')->default(false);
             $table->timestampTz('revoked_at')->nullable();
             $table->timestampsTz();
