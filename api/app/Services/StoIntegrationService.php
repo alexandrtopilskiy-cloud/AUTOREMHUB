@@ -107,6 +107,22 @@ final class StoIntegrationService
         return $row ? $this->status($row) : ['active' => false, 'state' => 'unconnected'];
     }
 
+    public function check(User $user): array
+    {
+        $this->authorize($user);
+        $row = StoIntegration::query()->where('organization_id', $user->organization_id)
+            ->where('tenant_id', $user->tenantId())->first();
+        if (!$row || !$row->active || $row->revoked_at !== null || !$row->outgoing_token) {
+            return ['reachable' => false, 'checkedAt' => now()->toIso8601String()];
+        }
+        try {
+            $reachable = $this->client->ping($row->connection_id, $row->outgoing_token);
+        } catch (\Throwable) {
+            $reachable = false;
+        }
+        return ['reachable' => $reachable, 'checkedAt' => now()->toIso8601String()];
+    }
+
     public function revoke(User $user): array
     {
         $this->authorize($user);
