@@ -63,6 +63,30 @@ final class StoRevocationServiceTest extends TestCase
         $this->assertTrue($b->refresh()->active);
     }
 
+    public function test_local_revocation_creates_one_outbox_event(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        $service = app(StoIntegrationService::class);
+        $service->revoke($user);
+        $first = $row->refresh()->revoked_at;
+        $this->assertNotNull($first);
+        $this->assertFalse($row->active);
+        $this->travel(1)->minutes();
+        $service->revoke($user);
+        $this->assertEquals($first, $row->refresh()->revoked_at);
+        $this->assertSame(1, DB::table('sto_revocation_outbox')
+            ->where('connection_id', $row->connection_id)->count());
+    }
+
     public function test_delivery_retries_and_requires_matching_acknowledgement(): void
     {
         $row = $this->connection(str_repeat('a', 43));
