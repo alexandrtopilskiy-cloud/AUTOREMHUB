@@ -87,6 +87,83 @@ final class StoRevocationServiceTest extends TestCase
             ->where('connection_id', $row->connection_id)->count());
     }
 
+    public function test_settings_status_and_revocation_are_scoped_to_organization(): void
+    {
+        $a = $this->connection(str_repeat('a', 43));
+        $b = $this->connection(str_repeat('b', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $a->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+            'access_rights' => ['integrations.manage'],
+        ]);
+        $service = app(StoIntegrationService::class);
+        $this->assertSame($a->connection_id, $service->current($user)['connectionId']);
+        $this->assertSame('pending', $service->revoke($user)['revocationSync']);
+        $this->assertTrue($b->refresh()->active);
+        $this->assertDatabaseMissing('sto_revocation_outbox', ['connection_id' => $b->connection_id]);
+        DB::table('sto_revocation_outbox')->where('connection_id', $a->connection_id)->update(['failed_at' => now()]);
+        $this->assertSame('failed', $service->current($user)['revocationSync']);
+        DB::table('sto_revocation_outbox')->where('connection_id', $a->connection_id)->update(['failed_at' => null, 'delivered_at' => now()]);
+        $this->assertSame('delivered', $service->current($user)['revocationSync']);
+    }
+
+    public function test_settings_actions_reject_station_without_integration_permission(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+            'access_rights' => ['requests.view'],
+        ]);
+        Http::fake();
+        $service = app(StoIntegrationService::class);
+        foreach (['current', 'check', 'revoke', 'connect', 'cancel'] as $action) {
+            try {
+                $action === 'connect' ? $service->connect($user, str_repeat('b', 43)) : $service->$action($user);
+                $this->fail('Unauthorized action: '.$action);
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertSame(403, $e->getStatusCode());
+            }
+        }
+        Http::assertNothingSent();
+        $this->assertTrue($row->refresh()->active);
+    }
+
+    public function test_live_check_requires_matching_peer_and_preserves_local_state(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        Http::preventStrayRequests();
+        Http::fake(['https://sto.autoremhub.ru/*' => Http::sequence()
+            ->push(['connectionId' => $row->connection_id, 'active' => true])
+            ->push(['connectionId' => (string) Str::uuid(), 'active' => true])
+            ->push([], 503)]);
+        $service = app(StoIntegrationService::class);
+        $this->assertTrue($service->check($user)['reachable']);
+        $this->assertFalse($service->check($user)['reachable']);
+        $this->assertFalse($service->check($user)['reachable']);
+        $this->assertTrue($row->refresh()->active);
+        $row->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        $this->assertFalse($service->check($user)['reachable']);
+        Http::assertSentCount(3);
+    }
+
     public function test_delivery_retries_and_requires_matching_acknowledgement(): void
     {
         $row = $this->connection(str_repeat('a', 43));
@@ -109,5 +186,65 @@ final class StoRevocationServiceTest extends TestCase
             if ($attempt < 3) $this->assertNull($event->delivered_at);
         }
         $this->assertNotNull($query()->first()->delivered_at);
+    }
+    public function test_cancellation_retries_and_requires_exact_acknowledgement(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $other = $this->connection(str_repeat('b', 43));
+        $row->forceFill(['active' => false, 'outgoing_token' => null])->save();
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id, 'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station', 'role' => 'station', 'password' => 'test-password-long', 'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        config(['sto_integration.bootstrap_token' => str_repeat('s', 64)]);
+        $ack = ['connectionId' => $row->connection_id, 'remoteOrganizationId' => (string) $row->organization_id, 'state' => 'cancelled'];
+        Http::preventStrayRequests();
+        Http::fake(['https://sto.autoremhub.ru/*' => Http::sequence()->push([], 503)
+            ->push(array_merge($ack, ['remoteOrganizationId' => '0']))
+            ->push(array_merge($ack, ['state' => 'registered']))
+            ->push($ack)]);
+        $service = app(StoIntegrationService::class);
+        for ($i = 0; $i < 2; $i++) {
+            try {
+                $service->cancel($user);
+                $this->fail('Invalid acknowledgement accepted');
+            } catch (\RuntimeException $e) {
+                $this->assertSame('cancelling', $service->current($user)['state']);
+            }
+        }
+        $this->assertSame('pending', $service->cancel($user)['state']);
+        $this->assertSame('unconnected', $service->cancel($user)['state']);
+        $this->assertDatabaseMissing('sto_integrations', ['id' => $row->id]);
+        $this->assertTrue($other->refresh()->active);
+        Http::assertSentCount(4);
+    }
+    public function test_cancellation_rejects_active_revoked_and_exchanged_connections(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id, 'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station', 'role' => 'station', 'password' => 'test-password-long', 'active' => true,
+        ]);
+        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        Http::fake();
+        $service = app(StoIntegrationService::class);
+        foreach ([
+            ['active' => true, 'revoked_at' => null, 'outgoing_token' => str_repeat('z', 43)],
+            ['active' => false, 'revoked_at' => null, 'outgoing_token' => str_repeat('z', 43)],
+            ['active' => false, 'revoked_at' => now(), 'outgoing_token' => null],
+        ] as $state) {
+            $row->forceFill($state)->save();
+            $this->assertFalse($service->current($user)['canCancel']);
+            try {
+                $service->cancel($user);
+                $this->fail('Protected connection was cancelled');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertSame(409, $e->getStatusCode());
+            }
+            $this->assertNull($row->refresh()->cancelling_at);
+        }
+        Http::assertNothingSent();
+        $this->assertDatabaseHas('sto_integrations', ['id' => $row->id]);
     }
 }

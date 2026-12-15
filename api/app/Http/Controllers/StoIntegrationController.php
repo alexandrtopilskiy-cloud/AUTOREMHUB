@@ -20,6 +20,16 @@ final class StoIntegrationController
         return response()->json($service->current($request->user()));
     }
 
+    public function check(Request $request, StoIntegrationService $service): JsonResponse
+    {
+        return response()->json($service->check($request->user()))->header('Cache-Control', 'no-store');
+    }
+
+    public function cancel(Request $request, StoIntegrationService $service): JsonResponse
+    {
+        return response()->json($service->cancel($request->user()))->header('Cache-Control', 'no-store');
+    }
+
     public function revoke(Request $request, StoIntegrationService $service): JsonResponse
     {
         return response()->json($service->revoke($request->user()));
