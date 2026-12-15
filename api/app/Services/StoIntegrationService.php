@@ -161,7 +161,12 @@ final class StoIntegrationService
 
     private function status(StoIntegration $row): array
     {
+        $event = $row->revoked_at !== null
+            ? DB::table('sto_revocation_outbox')->where('connection_id', $row->connection_id)->first()
+            : null;
         return [
+            'revocationSync' => $row->revoked_at === null ? null : (!$event ? 'received' :
+                ($event->delivered_at ? 'delivered' : ($event->failed_at ? 'failed' : 'pending'))),
             'connectionId' => $row->connection_id,
             'companyId' => $row->remote_company_id,
             'active' => $row->active,
