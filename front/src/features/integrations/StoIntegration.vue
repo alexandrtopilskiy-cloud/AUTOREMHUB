@@ -57,6 +57,7 @@ onMounted(refresh);
         <p>Подключение производственной системы текущей организации.</p>
         <p v-if="state">Статус: {{ labels[state.state] || "Неизвестно" }}</p>
         <form v-if="state && ['unconnected', 'pending'].includes(state.state)" @submit.prevent="connect">
+            <p v-if="state.state === 'pending'">Подключение не завершено. Повторите попытку с первоначальным кодом. Если срок действия кода истёк, обратитесь к администратору: создание нового кода не восстанавливает существующее подключение.</p>
             <label for="sto-pairing-code">Одноразовый код из STO.ARH</label>
             <input id="sto-pairing-code" v-model="code" type="password" autocomplete="off" maxlength="43" required :disabled="busy" />
             <button type="submit" :disabled="busy">Подключить STO.ARH</button>
