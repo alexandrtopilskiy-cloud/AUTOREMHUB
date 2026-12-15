@@ -87,6 +87,32 @@ final class StoRevocationServiceTest extends TestCase
             ->where('connection_id', $row->connection_id)->count());
     }
 
+    public function test_settings_actions_reject_station_without_integration_permission(): void
+    {
+        $row = $this->connection(str_repeat('a', 43));
+        $user = \App\Models\User::query()->create([
+            'organization_id' => $row->organization_id,
+            'login' => 'station-'.Str::random(10),
+            'display_name' => 'Station',
+            'role' => 'station',
+            'password' => 'test-password-long',
+            'active' => true,
+            'access_rights' => ['requests.view'],
+        ]);
+        Http::fake();
+        $service = app(StoIntegrationService::class);
+        foreach (['current', 'check', 'revoke', 'connect'] as $action) {
+            try {
+                $action === 'connect' ? $service->connect($user, str_repeat('b', 43)) : $service->$action($user);
+                $this->fail('Unauthorized action: '.$action);
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertSame(403, $e->getStatusCode());
+            }
+        }
+        Http::assertNothingSent();
+        $this->assertTrue($row->refresh()->active);
+    }
+
     public function test_live_check_requires_matching_peer_and_preserves_local_state(): void
     {
         $row = $this->connection(str_repeat('a', 43));
