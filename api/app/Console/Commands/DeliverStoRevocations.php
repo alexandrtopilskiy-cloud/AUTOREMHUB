@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Console\Commands;
 
 use App\Models\StoIntegration;
+use App\Services\StoIntegrationApiClient;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -39,7 +40,7 @@ final class DeliverStoRevocations extends Command
                     $token = $recovery ? $connection->pending_incoming_token : $connection->outgoing_token;
                     $response = Http::acceptJson()->withToken($token)
                         ->connectTimeout(5)->timeout(15)->withOptions(['allow_redirects' => false])
-                        ->post('https://sto.autoremhub.ru/api/integrations/v1/connections/'.$row->connection_id.($recovery ? '/recover-revoke' : '/revoke'));
+                        ->post(StoIntegrationApiClient::baseUrl().'/connections/'.$row->connection_id.($recovery ? '/recover-revoke' : '/revoke'));
                     if ($response->successful() && $response->json('connectionId') === $row->connection_id
                         && $response->json('state') === 'revoked') {
                         $query()->where('attempts', $attempt)->update(['delivered_at' => now(),
