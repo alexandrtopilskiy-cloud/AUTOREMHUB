@@ -202,6 +202,7 @@ final class StoIntegrationService
             'connectionId' => $row->connection_id,
             'companyId' => $row->remote_company_id,
             'active' => $row->active,
+            'canCancel' => !$row->active && $row->revoked_at === null && $row->outgoing_token === null,
             'state' => $row->revoked_at !== null ? 'revoked' : ($row->active ? 'active' : ($row->cancelling_at !== null ? 'cancelling' : 'pending')),
             'revokedAt' => $row->revoked_at?->toISOString(),
         ];
