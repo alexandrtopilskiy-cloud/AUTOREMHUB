@@ -38,7 +38,7 @@ final class StoIntegrationService
             abort_unless($org->kind === OrganizationKind::Station, 403);
             $row = StoIntegration::query()->where('organization_id', $org->id)->first();
             if ($row) {
-                abort_if($row->revoked_at !== null, 409);
+                abort_if($row->revoked_at !== null || $row->cancelling_at !== null, 409);
                 if (!$row->active) {
                     abort_unless(hash_equals((string) $row->pairing_code_hash, hash('sha256', $code)), 409);
                 }
@@ -65,6 +65,7 @@ final class StoIntegrationService
             DB::transaction(function () use ($row, $result): void {
                 $current = StoIntegration::query()->lockForUpdate()->findOrFail($row->id);
                 abort_if($current->connection_id !== $row->connection_id, 409);
+                abort_if($current->cancelling_at !== null && $current->revoked_at === null, 409);
                 if ($current->outgoing_token !== null) {
                     abort_unless($current->remote_company_id === $result['companyId']
                         && hash_equals($current->outgoing_token, $result['incomingToken']), 409);
@@ -90,10 +91,31 @@ final class StoIntegrationService
         }
         DB::transaction(function () use ($row): void {
             $current = StoIntegration::query()->lockForUpdate()->findOrFail($row->id);
-            abort_if($current->revoked_at !== null || $current->connection_id !== $row->connection_id, 409);
+            abort_if($current->revoked_at !== null || $current->cancelling_at !== null || $current->connection_id !== $row->connection_id, 409);
             $current->forceFill(['active' => true, 'pairing_code_hash' => null])->save();
         });
         return $this->status($row->refresh());
+    }
+
+    public function cancel(User $user): array
+    {
+        $this->authorize($user);
+        $row = DB::transaction(function () use ($user): StoIntegration {
+            $row = StoIntegration::query()->where('organization_id', $user->organization_id)
+                ->where('tenant_id', $user->tenantId())->lockForUpdate()->firstOrFail();
+            abort_if($row->active || $row->revoked_at !== null || $row->outgoing_token !== null, 409);
+            $row->forceFill(['cancelling_at' => $row->cancelling_at ?? now()])->save();
+            return $row;
+        });
+        $this->client->cancel($row->connection_id, (string) $row->organization_id);
+        DB::transaction(function () use ($row): void {
+            $current = StoIntegration::query()->lockForUpdate()->findOrFail($row->id);
+            abort_if($current->connection_id !== $row->connection_id || $current->active
+                || $current->revoked_at !== null || $current->outgoing_token !== null
+                || $current->cancelling_at === null, 409);
+            $current->delete();
+        });
+        return ['active' => false, 'state' => 'unconnected'];
     }
 
     public function authenticate(string $token): ?StoIntegration
@@ -176,7 +198,7 @@ final class StoIntegrationService
             'connectionId' => $row->connection_id,
             'companyId' => $row->remote_company_id,
             'active' => $row->active,
-            'state' => $row->revoked_at !== null ? 'revoked' : ($row->active ? 'active' : 'pending'),
+            'state' => $row->revoked_at !== null ? 'revoked' : ($row->active ? 'active' : ($row->cancelling_at !== null ? 'cancelling' : 'pending')),
             'revokedAt' => $row->revoked_at?->toISOString(),
         ];
     }
