@@ -107,15 +107,19 @@ final class StoIntegrationService
             $row->forceFill(['cancelling_at' => $row->cancelling_at ?? now()])->save();
             return $row;
         });
-        $this->client->cancel($row->connection_id, (string) $row->organization_id);
-        DB::transaction(function () use ($row): void {
+        $outcome = $this->client->cancel($row->connection_id, (string) $row->organization_id);
+        return DB::transaction(function () use ($row, $outcome): array {
             $current = StoIntegration::query()->lockForUpdate()->findOrFail($row->id);
             abort_if($current->connection_id !== $row->connection_id || $current->active
                 || $current->revoked_at !== null || $current->outgoing_token !== null
                 || $current->cancelling_at === null, 409);
+            if ($outcome === 'registered') {
+                $current->forceFill(['cancelling_at' => null])->save();
+                return $this->status($current);
+            }
             $current->delete();
+            return ['active' => false, 'state' => 'unconnected'];
         });
-        return ['active' => false, 'state' => 'unconnected'];
     }
 
     public function authenticate(string $token): ?StoIntegration
