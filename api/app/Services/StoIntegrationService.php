@@ -72,7 +72,7 @@ final class StoIntegrationService
                 if ($current->revoked_at !== null) {
                     DB::table('sto_revocation_outbox')->where('connection_id', $current->connection_id)
                         ->whereNull('delivered_at')->update(['failed_at' => null, 'next_attempt_at' => now(),
-                            'attempts' => 0, 'last_error_code' => null, 'updated_at' => now()]);
+                            'attempts' => DB::raw('attempts + 1'), 'last_error_code' => null, 'updated_at' => now()]);
                 }
             });
             $row->refresh();
