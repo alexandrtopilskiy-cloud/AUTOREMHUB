@@ -15,6 +15,16 @@ final class StoIntegrationController
         return response()->json($service->connect($request->user(), $data['code']));
     }
 
+    public function current(Request $request, StoIntegrationService $service): JsonResponse
+    {
+        return response()->json($service->current($request->user()));
+    }
+
+    public function revoke(Request $request, StoIntegrationService $service): JsonResponse
+    {
+        return response()->json($service->revoke($request->user()));
+    }
+
     public function ping(Request $request): JsonResponse
     {
         $connection = $request->attributes->get('sto_integration');
