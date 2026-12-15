@@ -58,6 +58,13 @@ jobs:
         with:
           path: ~/.cache/composer
           key: composer-${{ hashFiles('api/composer.lock') }}
+      - name: Validate integration preflight syntax
+        working-directory: .
+        run: |
+          bash -n deploy/check-sto-integration.sh
+          { printf '<?php\n'; sed -n "/^if php -r '/,/^' 2>/p" deploy/check-sto-integration.sh | sed '1d;$d'; } > "$RUNNER_TEMP/arh-preflight.php"
+          test "$(wc -l < "$RUNNER_TEMP/arh-preflight.php")" -gt 5
+          php -l "$RUNNER_TEMP/arh-preflight.php"
       - run: composer install --prefer-dist --no-interaction --no-progress
       - run: composer lint
       - run: php artisan config:clear
