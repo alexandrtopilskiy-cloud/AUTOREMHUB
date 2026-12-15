@@ -93,12 +93,34 @@ final class StoIntegrationService
             ->first();
     }
 
+    public function current(User $user): array
+    {
+        $this->authorize($user);
+        $row = StoIntegration::query()->where('organization_id', $user->organization_id)
+            ->where('tenant_id', $user->tenantId())->first();
+        return $row ? $this->status($row) : ['active' => false, 'state' => 'unconnected'];
+    }
+
+    public function revoke(User $user): array
+    {
+        $this->authorize($user);
+        $row = DB::transaction(function () use ($user): StoIntegration {
+            $row = StoIntegration::query()->where('organization_id', $user->organization_id)
+                ->where('tenant_id', $user->tenantId())->lockForUpdate()->firstOrFail();
+            $row->forceFill(['active' => false, 'revoked_at' => $row->revoked_at ?? now()])->save();
+            return $row;
+        });
+        return $this->status($row);
+    }
+
     private function status(StoIntegration $row): array
     {
         return [
             'connectionId' => $row->connection_id,
             'companyId' => $row->remote_company_id,
             'active' => $row->active,
+            'state' => $row->revoked_at !== null ? 'revoked' : ($row->active ? 'active' : 'pending'),
+            'revokedAt' => $row->revoked_at?->toISOString(),
         ];
     }
 }
