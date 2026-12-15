@@ -7,7 +7,7 @@ const code = ref("");
 const busy = ref(false);
 const error = ref("");
 const checkResult = ref(null);
-const labels = { unconnected: "Не подключено", pending: "Ожидает подтверждения", active: "Подключено", revoked: "Отключено" };
+const labels = { unconnected: "Не подключено", pending: "Ожидает подтверждения", cancelling: "Ожидает отмены", active: "Подключено", revoked: "Отключено" };
 const syncLabels = { unknown: "Нет записи о локальной доставке отзыва", delivered: "Отзыв подтверждён вторым сервером", failed: "Ошибка доставки отзыва. Обратитесь к администратору.", pending: "Ожидает доставки отзыва" };
 const path = "/settings/sto-integration";
 async function check() {
@@ -39,6 +39,18 @@ async function connect() {
         error.value = "Подключение не подтверждено. Проверьте код и повторите с тем же кодом.";
     } finally { busy.value = false; }
 }
+async function cancel() {
+    if (!window.confirm("Отменить незавершённую попытку подключения?")) return;
+    busy.value = true; error.value = "";
+    try {
+        state.value = await http.request(path + "/cancel", { method: "POST", timeoutMs: 25000 });
+        if (state.value.state === "unconnected") code.value = "";
+        else error.value = "Подключение уже зарегистрировано. Повторите с первоначальным кодом.";
+    } catch {
+        try { state.value = await http.request(path); } catch { state.value = null; }
+        error.value = "Отмена не подтверждена. Обновите статус и повторите попытку.";
+    } finally { busy.value = false; }
+}
 async function revoke() {
     checkResult.value = null;
     if (!window.confirm("Отключить интеграцию? Повторное подключение пока недоступно.")) return;
@@ -57,11 +69,12 @@ onMounted(refresh);
         <p>Подключение производственной системы текущей организации.</p>
         <p v-if="state">Статус: {{ labels[state.state] || "Неизвестно" }}</p>
         <form v-if="state && ['unconnected', 'pending'].includes(state.state)" @submit.prevent="connect">
-            <p v-if="state.state === 'pending'">Подключение не завершено. Повторите попытку с первоначальным кодом. Если срок действия кода истёк, обратитесь к администратору: создание нового кода не восстанавливает существующее подключение.</p>
+            <p v-if="state.state === 'pending'">Подключение не завершено. Повторите попытку с первоначальным кодом. Если код ошибочный, попробуйте отменить попытку перед созданием нового кода.</p>
             <label for="sto-pairing-code">Одноразовый код из STO.ARH</label>
             <input id="sto-pairing-code" v-model="code" type="password" autocomplete="off" maxlength="43" required :disabled="busy" />
             <button type="submit" :disabled="busy">Подключить STO.ARH</button>
         </form>
+        <button v-if="state && ['pending', 'cancelling'].includes(state.state)" type="button" :disabled="busy" @click="cancel">Отменить попытку подключения</button>
         <button type="button" :disabled="busy" @click="refresh">Обновить статус</button>
         <button v-if="state && ['active', 'pending'].includes(state.state)" type="button" :disabled="busy" @click="revoke">Отключить интеграцию</button>
         <p v-if="state?.state === 'revoked'">Доступ отключён локально. Повторное подключение пока недоступно.</p>
