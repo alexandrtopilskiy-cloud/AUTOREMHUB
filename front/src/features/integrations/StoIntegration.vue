@@ -6,9 +6,17 @@ const state = ref(null);
 const code = ref("");
 const busy = ref(false);
 const error = ref("");
+const checkResult = ref(null);
 const labels = { unconnected: "Не подключено", pending: "Ожидает подтверждения", active: "Подключено", revoked: "Отключено" };
 const path = "/settings/sto-integration";
+async function check() {
+    busy.value = true; checkResult.value = null; error.value = "";
+    try { checkResult.value = await http.request(path + "/check", { method: "POST" }); }
+    catch { error.value = "Не удалось выполнить проверку связи."; }
+    finally { busy.value = false; }
+}
 async function refresh() {
+    checkResult.value = null;
     busy.value = true;
     error.value = "";
     try { state.value = await http.request(path); }
@@ -31,6 +39,7 @@ async function connect() {
     } finally { busy.value = false; }
 }
 async function revoke() {
+    checkResult.value = null;
     if (!window.confirm("Отключить интеграцию? Повторное подключение пока недоступно.")) return;
     busy.value = true;
     error.value = "";
@@ -54,6 +63,8 @@ onMounted(refresh);
         <button type="button" :disabled="busy" @click="refresh">Обновить статус</button>
         <button v-if="state && ['active', 'pending'].includes(state.state)" type="button" :disabled="busy" @click="revoke">Отключить интеграцию</button>
         <p v-if="state?.state === 'revoked'">Доступ отключён локально. Повторное подключение пока недоступно.</p>
+        <button v-if="state?.state === 'active'" type="button" :disabled="busy" @click="check">Проверить связь</button>
+        <p v-if="checkResult" role="status">{{ checkResult.reachable ? "Связь подтверждена" : "Связь не подтверждена" }} · {{ new Date(checkResult.checkedAt).toLocaleString("ru-RU") }}</p>
         <p v-if="error" role="alert">{{ error }}</p>
     </section>
 </template>
