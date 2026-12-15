@@ -113,6 +113,21 @@ final class StoIntegrationService
         return $this->status($row);
     }
 
+    public function receiveRevocation(string $connectionId, string $token): ?array
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{43}$/D', $token)) return null;
+
+        return DB::transaction(function () use ($connectionId, $token): ?array {
+            $row = StoIntegration::query()->where('connection_id', $connectionId)
+                ->where('incoming_token_hash', hash('sha256', $token))
+                ->lockForUpdate()->first();
+            if (!$row) return null;
+
+            $row->forceFill(['active' => false, 'revoked_at' => $row->revoked_at ?? now()])->save();
+            return ['connectionId' => $row->connection_id, 'state' => 'revoked'];
+        });
+    }
+
     private function status(StoIntegration $row): array
     {
         return [
