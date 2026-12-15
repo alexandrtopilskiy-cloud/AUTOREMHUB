@@ -25,6 +25,14 @@ final class StoIntegrationController
         return response()->json($service->revoke($request->user()));
     }
 
+    public function receiveRevocation(Request $request, StoIntegrationService $service, string $connectionId): JsonResponse
+    {
+        $result = $service->receiveRevocation($connectionId, $request->bearerToken() ?? '');
+        return $result === null
+            ? response()->json(['message' => 'Unauthenticated.'], 401)
+            : response()->json($result);
+    }
+
     public function ping(Request $request): JsonResponse
     {
         $connection = $request->attributes->get('sto_integration');
