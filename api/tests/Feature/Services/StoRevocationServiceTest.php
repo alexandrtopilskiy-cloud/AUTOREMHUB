@@ -74,7 +74,7 @@ final class StoRevocationServiceTest extends TestCase
             'password' => 'test-password-long',
             'active' => true,
         ]);
-        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        $user->forceFill(['access_rights' => ['requests.view']])->save();
         $service = app(StoIntegrationService::class);
         $service->revoke($user);
         $first = $row->refresh()->revoked_at;
@@ -98,7 +98,7 @@ final class StoRevocationServiceTest extends TestCase
             'role' => 'station',
             'password' => 'test-password-long',
             'active' => true,
-            'access_rights' => ['integrations.manage'],
+            'access_rights' => ['requests.view'],
         ]);
         $service = app(StoIntegrationService::class);
         $this->assertSame($a->connection_id, $service->current($user)['connectionId']);
@@ -111,7 +111,7 @@ final class StoRevocationServiceTest extends TestCase
         $this->assertSame('delivered', $service->current($user)['revocationSync']);
     }
 
-    public function test_settings_actions_reject_station_without_integration_permission(): void
+    public function test_settings_actions_reject_inactive_station_user(): void
     {
         $row = $this->connection(str_repeat('a', 43));
         $user = \App\Models\User::query()->create([
@@ -123,8 +123,10 @@ final class StoRevocationServiceTest extends TestCase
             'active' => true,
             'access_rights' => ['requests.view'],
         ]);
-        Http::fake();
         $service = app(StoIntegrationService::class);
+        $this->assertSame($row->connection_id, $service->current($user)['connectionId']);
+        $user->forceFill(['active' => false])->save();
+        Http::fake();
         foreach (['current', 'check', 'revoke', 'connect', 'cancel'] as $action) {
             try {
                 $action === 'connect' ? $service->connect($user, str_repeat('b', 43)) : $service->$action($user);
@@ -148,7 +150,7 @@ final class StoRevocationServiceTest extends TestCase
             'password' => 'test-password-long',
             'active' => true,
         ]);
-        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        $user->forceFill(['access_rights' => ['requests.view']])->save();
         Http::preventStrayRequests();
         Http::fake(['https://sto.autoremhub.ru/*' => Http::sequence()
             ->push(['connectionId' => $row->connection_id, 'active' => true])
@@ -196,7 +198,7 @@ final class StoRevocationServiceTest extends TestCase
             'organization_id' => $row->organization_id, 'login' => 'station-'.Str::random(10),
             'display_name' => 'Station', 'role' => 'station', 'password' => 'test-password-long', 'active' => true,
         ]);
-        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        $user->forceFill(['access_rights' => ['requests.view']])->save();
         config(['sto_integration.bootstrap_token' => str_repeat('s', 64)]);
         $ack = ['connectionId' => $row->connection_id, 'remoteOrganizationId' => (string) $row->organization_id, 'state' => 'cancelled'];
         Http::preventStrayRequests();
@@ -226,7 +228,7 @@ final class StoRevocationServiceTest extends TestCase
             'organization_id' => $row->organization_id, 'login' => 'station-'.Str::random(10),
             'display_name' => 'Station', 'role' => 'station', 'password' => 'test-password-long', 'active' => true,
         ]);
-        $user->forceFill(['access_rights' => ['integrations.manage']])->save();
+        $user->forceFill(['access_rights' => ['requests.view']])->save();
         Http::fake();
         $service = app(StoIntegrationService::class);
         foreach ([
