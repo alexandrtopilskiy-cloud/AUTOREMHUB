@@ -10,9 +10,11 @@ use Symfony\Component\HttpFoundation\Response;
 
 final class AuthenticateStoIntegration
 {
-    public function handle(Request $request, Closure $next, StoIntegrationService $service): Response
+    public function __construct(private readonly StoIntegrationService $service) {}
+
+    public function handle(Request $request, Closure $next): Response
     {
-        $connection = $service->authenticate($request->bearerToken() ?? '');
+        $connection = $this->service->authenticate($request->bearerToken() ?? '');
         abort_unless($connection !== null, 401);
         $request->attributes->set('sto_integration', $connection);
         return $next($request);

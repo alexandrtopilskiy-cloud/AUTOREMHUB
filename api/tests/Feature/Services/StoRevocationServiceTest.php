@@ -249,4 +249,17 @@ final class StoRevocationServiceTest extends TestCase
         Http::assertNothingSent();
         $this->assertDatabaseHas('sto_integrations', ['id' => $row->id]);
     }
+    public function test_ping_route_authenticates_through_real_middleware(): void
+    {
+        $token = str_repeat('a', 43);
+        $row = $this->connection($token);
+        $url = '/api/integrations/v1/ping';
+        $this->getJson($url)->assertUnauthorized();
+        $this->getJson($url, ['Authorization' => 'Bearer '.str_repeat('b', 43)])->assertUnauthorized();
+        $this->getJson($url, ['Authorization' => 'Bearer '.$token])
+            ->assertOk()->assertJsonPath('connectionId', $row->connection_id)
+            ->assertJsonPath('active', true);
+        $row->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        $this->getJson($url, ['Authorization' => 'Bearer '.$token])->assertUnauthorized();
+    }
 }
