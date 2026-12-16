@@ -19,8 +19,7 @@ final class StoIntegrationService
     private function authorize(User $user): void
     {
         abort_unless($user->hasPlatformAccess()
-            && $user->organization->kind === OrganizationKind::Station
-            && in_array('integrations.manage', $user->access_rights ?? [], true), 403);
+            && $user->organization->kind === OrganizationKind::Station, 403);
     }
 
     public function connect(User $user, string $code): array
