@@ -262,4 +262,32 @@ final class StoRevocationServiceTest extends TestCase
         $row->forceFill(['active' => false, 'revoked_at' => now()])->save();
         $this->getJson($url, ['Authorization' => 'Bearer '.$token])->assertUnauthorized();
     }
+
+    public function test_work_catalog_is_authenticated_and_tenant_scoped(): void
+    {
+        $token = str_repeat('a', 43);
+        $a = $this->connection($token);
+        $b = $this->connection(str_repeat('b', 43));
+        $create = fn ($row, $name, $active = true, $archived = null) =>
+            \App\Models\WorkType::query()->create([
+                'tenant_id' => $row->tenant_id, 'name' => $name,
+                'active' => $active, 'archived_at' => $archived,
+                'group_name' => 'Прочее',
+            ]);
+        $visible = $create($a, 'Visible');
+        $create($a, 'Inactive', false);
+        $create($a, 'Archived', true, now());
+        $create($b, 'Foreign');
+        $url = '/api/integrations/v1/catalog/work-types';
+        $this->getJson($url)->assertUnauthorized();
+        $this->getJson($url, ['Authorization' => 'Bearer '.$token])
+            ->assertOk()->assertJsonCount(1, 'items')
+            ->assertJsonPath('items.0.id', (string) $visible->id)
+            ->assertJsonPath('items.0.name', 'Visible')
+            ->assertJsonPath('nextCursor', null);
+        $this->getJson($url.'?after='.$visible->id, ['Authorization' => 'Bearer '.$token])
+            ->assertOk()->assertJsonCount(0, 'items');
+        $a->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        $this->getJson($url, ['Authorization' => 'Bearer '.$token])->assertUnauthorized();
+    }
 }
