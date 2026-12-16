@@ -68,6 +68,8 @@ jobs:
       - run: composer install --prefer-dist --no-interaction --no-progress
       - run: composer lint
       - run: php artisan config:clear
+      - name: Validate scheduler runtime
+        run: php artisan schedule:list
       - run: vendor/bin/phpunit --colors=never
 
   front-tests:
