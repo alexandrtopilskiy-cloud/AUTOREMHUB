@@ -69,6 +69,8 @@ jobs:
       - run: composer lint
       - run: php artisan config:clear
       - name: Validate scheduler runtime
+        env:
+          CACHE_STORE: array
         run: php artisan schedule:list
       - run: vendor/bin/phpunit --colors=never
 
