@@ -264,7 +264,7 @@ export default {
                     key: "settings",
                     title: "Настройки",
                     icon: "⚙",
-                    items: [{ key: "warehouseSettings", label: "Складской учёт" }, ...(this.user?.role === "station" && this.user?.accessRights?.includes("integrations.manage") ? [{ key: "stoIntegration", label: "Интеграция STO.ARH" }] : [])],
+                    items: [{ key: "warehouseSettings", label: "Складской учёт" }, ...(this.user?.role === "station" ? [{ key: "stoIntegration", label: "Интеграция STO.ARH" }] : [])],
                 });
             }
             if (this.user?.role === "manager" && this.user?.permissions?.canUseDeveloperTools) {
@@ -2583,7 +2583,7 @@ export default {
                             v-else-if="active?.kind === 'edo'"
                             @open-request="openRequestById"
                         />
-                        <StoIntegration v-else-if="active?.kind === 'sto-integration' && user?.role === 'station' && user?.accessRights?.includes('integrations.manage')" />
+                        <StoIntegration v-else-if="active?.kind === 'sto-integration' && user?.role === 'station'" />
                         <WarehouseSettings
                             v-else-if="active?.kind === 'warehouse-settings'"
                             @notify="notify"
