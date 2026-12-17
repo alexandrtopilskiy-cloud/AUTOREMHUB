@@ -52,19 +52,51 @@ final class StoReservationOutbox
         return $value === null ? null : json_decode($value, true, 64, JSON_THROW_ON_ERROR);
     }
 
-    private function currentConnection(RepairRequest $request): ?StoIntegration
+    private function assignedStation(RepairRequest $request): ?Station
     {
-        $station = Station::query()->where('tenant_id', $request->tenant_id)
+        return Station::query()->where('tenant_id', $request->tenant_id)
             ->whereKey($request->assigned_station_id)->where('active', true)
             ->whereHas('organization', fn ($query) => $query
                 ->where('tenant_id', $request->tenant_id)->where('kind', OrganizationKind::Station->value))
             ->first();
+    }
+
+    private function currentConnection(RepairRequest $request): ?StoIntegration
+    {
+        $station = $this->assignedStation($request);
         if (!$station) {
             return null;
         }
         return StoIntegration::query()->where('tenant_id', $request->tenant_id)
             ->where('organization_id', $station->organization_id)
             ->where('active', true)->whereNull('revoked_at')->whereNull('cancelling_at')->first();
+    }
+
+    private function genuinelyUnconnected(RepairRequest $request): bool
+    {
+        $station = $this->assignedStation($request);
+        return $station !== null && !StoIntegration::query()->where('tenant_id', $request->tenant_id)
+            ->where('organization_id', $station->organization_id)->exists();
+    }
+
+    /** Prefer the one live cycle (including an unacknowledged hold). Otherwise
+     * return the newest released history row. Callers changing intent hold
+     * the request row lock before selecting/locking its reservation history. */
+    private function binding(RepairRequest $request, bool $lock = false): ?object
+    {
+        $query = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)
+            ->orderByRaw("CASE WHEN remote_state = 'RELEASED' THEN 1 ELSE 0 END")
+            ->orderByDesc('id');
+        if ($lock) {
+            $query->lockForUpdate();
+        }
+        return $query->first();
+    }
+
+    private function hasUnresolved(RepairRequest $request): bool
+    {
+        return DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
+            ->where('status', '<>', 'delivered')->exists();
     }
 
     private function assertCatalog(RepairRequest $request, array $availability): void
@@ -94,9 +126,7 @@ final class StoReservationOutbox
      */
     public function assertRequestMutable(RepairRequest $request): void
     {
-        $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->first();
-        if ($binding && DB::table(self::COMMANDS)->where('binding_id', $binding->id)
-            ->where('status', '<>', 'delivered')->exists()) {
+        if ($this->hasUnresolved($request)) {
             $this->conflict('STO_RESERVATION_PENDING_OR_REVIEW');
         }
     }
@@ -108,7 +138,7 @@ final class StoReservationOutbox
      */
     public function assertMutationResult(RepairRequest $request, RepairStage $from): void
     {
-        $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->first();
+        $binding = $this->binding($request);
         if (!$binding) {
             return;
         }
@@ -120,6 +150,15 @@ final class StoReservationOutbox
             && $from === $request->stage
             && (int) $binding->remote_revision === $request->revision
             && in_array($binding->remote_state, ['CONFIRMED', 'RELEASED'], true)) {
+            // A verified release may be consumed either by return to draft
+            // or by actual reassignment in stage 1. No unrelated patch may
+            // consume its revision while the old cycle is being closed.
+            if ($binding->remote_state === 'RELEASED' && $from === RepairStage::ManagerRouting
+                && (int) $request->getOriginal('assigned_station_id') === (int) $binding->station_id
+                && (int) $request->assigned_station_id !== (int) $binding->station_id) {
+                $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], true);
+                return;
+            }
             $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
         }
     }
@@ -131,12 +170,30 @@ final class StoReservationOutbox
      */
     public function assertTransitionReady(RepairRequest $request, RepairStage $to): void
     {
-        $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->first();
+        $binding = $this->binding($request);
         if (!$binding) {
             return;
         }
         $this->assertRequestMutable($request);
         $from = $request->stage;
+
+        if ($binding->remote_state === 'RELEASED') {
+            $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], false);
+            if ($from === RepairStage::Draft
+                || ($from === RepairStage::ManagerRouting && $to === RepairStage::Draft)) {
+                return;
+            }
+            // Only a genuinely unconnected newly assigned station may
+            // continue the legacy flow. A disabled/revoked connection is
+            // not unconnected. Do not treat old history as a live booking.
+            if ((int) $binding->remote_revision < $request->revision
+                && ($this->genuinelyUnconnected($request)
+                    || $from->value >= RepairStage::WaitingVehicle->value
+                    || $to->value < $from->value)) {
+                return;
+            }
+            $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+        }
 
         if ($from->value >= RepairStage::WaitingVehicle->value) {
             if ($to->value < RepairStage::WaitingVehicle->value) {
@@ -146,9 +203,8 @@ final class StoReservationOutbox
         }
 
         if ($from === RepairStage::Draft) {
-            // A released identity remains historical until a new reservation
-            // cycle is supported; routing back to stage 1 does not book time.
-            return;
+            // A live binding in draft indicates divergent lifecycle state.
+            $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
         }
 
         if ((int) $request->assigned_station_id !== (int) $binding->station_id) {
@@ -256,20 +312,36 @@ final class StoReservationOutbox
                 $this->conflict('STO_CONNECTION_UNAVAILABLE');
             }
             StoReservationContract::assertToken($connection->outgoing_token);
-            $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->lockForUpdate()->first();
+            $binding = $this->binding($request, true);
+            // Idempotency and the unresolved-command fence span every cycle,
+            // not only the most recent binding.
+            $previous = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
+                ->where('revision', $revision)->first();
+            if ($previous && ($previous->action !== $action || (int) $previous->binding_id !== (int) ($binding?->id))) {
+                $this->conflict('STO_COMMAND_CONFLICT');
+            }
+            if (!$previous) {
+                $lastRevision = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)->max('revision');
+                if ($this->hasUnresolved($request) || ($lastRevision !== null && $revision <= (int) $lastRevision)) {
+                    $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+                }
+                if ($binding && $action === 'hold') {
+                    if ($binding->remote_state !== 'RELEASED') {
+                        $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+                    }
+                    $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], false);
+                    // Do not repoint or overwrite the old station/connection.
+                    // The new cycle gets its own binding and exact journal.
+                    $binding = null;
+                } elseif ($binding && ($binding->remote_state !== 'HELD' || $revision <= (int) $binding->remote_revision)) {
+                    $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+                }
+            }
             if ($binding && ($binding->connection_id !== $connection->connection_id || (int) $binding->station_id !== (int) $request->assigned_station_id)) {
                 $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
             }
             if (!$binding && $action !== 'hold') {
                 $this->conflict('STO_RESERVATION_REQUIRED');
-            }
-            $previous = $binding ? DB::table(self::COMMANDS)->where('binding_id', $binding->id)->where('revision', $revision)->first() : null;
-            if ($previous && $previous->action !== $action) {
-                $this->conflict('STO_COMMAND_CONFLICT');
-            }
-            if ($binding && !$previous && (DB::table(self::COMMANDS)->where('binding_id', $binding->id)->where('status', '<>', 'delivered')->exists()
-                || $action === 'hold' || $binding->remote_state !== 'HELD' || $revision <= $binding->remote_revision)) {
-                $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
             }
             $commandId = $previous?->command_id ?? (string) Str::uuid();
             $placement = in_array($action, ['hold', 'rebook'], true);
@@ -315,7 +387,8 @@ final class StoReservationOutbox
                 ]);
             }
             DB::table(self::COMMANDS)->insert([
-                'command_id' => $commandId, 'binding_id' => $bindingId, 'action' => $action, 'revision' => $revision,
+                'command_id' => $commandId, 'binding_id' => $bindingId, 'repair_request_id' => $request->id,
+                'action' => $action, 'revision' => $revision,
                 'source_stage' => $stage, 'reservation_id' => $reservationId,
                 'payload' => self::encode($payload), 'current_route' => $currentRoute === null ? null : self::encode($currentRoute),
                 'intent_hash' => $hash, 'work_snapshot_hash' => $workSnapshotHash,
@@ -349,7 +422,8 @@ final class StoReservationOutbox
 
     private function fresh(?RepairRequest $request, object $binding, object $command, array $payload): bool
     {
-        if (!$request || $request->uuid !== $binding->request_uuid || (int) $request->tenant_id !== (int) $binding->tenant_id
+        if (!$request || (int) $command->repair_request_id !== (int) $request->id
+            || $request->uuid !== $binding->request_uuid || (int) $request->tenant_id !== (int) $binding->tenant_id
             || (int) $request->assigned_station_id !== (int) $binding->station_id
             || $request->revision !== (int) $command->revision || $request->stage->value !== (int) $command->source_stage
             || !self::allowedStage($command->action, $request->stage->value)) {
@@ -416,7 +490,9 @@ final class StoReservationOutbox
                 return; // A later leased attempt owns completion.
             }
             if (($current->remote_reservation_id !== null && $current->remote_reservation_id !== $receipt['reservationId'])
-                || ($current->remote_revision !== null && (int) $current->remote_revision >= $receipt['revision'])) {
+                || ($current->remote_revision !== null && (int) $current->remote_revision >= $receipt['revision'])
+                || DB::table(self::BINDINGS)->where('connection_id', $current->connection_id)
+                    ->where('remote_reservation_id', $receipt['reservationId'])->where('id', '<>', $current->id)->exists()) {
                 $this->review($command, 'remote_diverged', $receipt);
                 return;
             }
@@ -432,6 +508,27 @@ final class StoReservationOutbox
                 'lease_token' => null, 'lease_until' => null, 'next_attempt_at' => null, 'updated_at' => now(),
             ]);
         });
+    }
+
+
+    /**
+     * A new hold's request-ID lookup may return the old released cycle if a
+     * transport failure happened before the new command committed. Only
+     * retry on an exact previously verified release on this connection.
+     */
+    private function isPreviousReleasedEffect(object $binding, object $command, array $observed): bool
+    {
+        if ($command->action !== 'hold' || $binding->remote_reservation_id !== null
+            || $observed['state'] !== 'RELEASED' || $observed['revision'] >= (int) $command->revision) {
+            return false;
+        }
+        $old = DB::table(self::BINDINGS)->where('repair_request_id', $binding->repair_request_id)
+            ->where('connection_id', $binding->connection_id)->where('remote_state', 'RELEASED')
+            ->orderByDesc('remote_revision')->first();
+        return $old !== null && $old->remote_reservation_id === $observed['reservationId']
+            && (int) $old->remote_revision === $observed['revision'] && self::decode($old->remote_route) === $observed['route']
+            && DB::table(self::COMMANDS)->where('binding_id', $old->id)->where('revision', $observed['revision'])
+                ->where('action', 'release')->where('status', 'delivered')->exists();
     }
 
     /** No database transaction spanning HTTP. Ambiguity retains the same
@@ -512,9 +609,10 @@ final class StoReservationOutbox
                 }
                 // Retry a transport-ambiguous follow-up only if the previous
                 // authoritative state is still present, not a divergent route.
-                if ($binding->remote_reservation_id === $observed['reservationId']
+                if (($binding->remote_reservation_id === $observed['reservationId']
                     && (int) $binding->remote_revision === $observed['revision'] && $binding->remote_state === $observed['state']
-                    && self::decode($binding->remote_route) === $observed['route']) {
+                    && self::decode($binding->remote_route) === $observed['route'])
+                    || $this->isPreviousReleasedEffect($binding, $command, $observed)) {
                     if ($error->kind === 'ambiguous') {
                         $this->retry($command, $error);
                     } else {
