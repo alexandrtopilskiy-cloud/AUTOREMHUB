@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Exceptions\StoReservationException;
+use Closure;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
@@ -85,6 +87,48 @@ final class StoIntegrationApiClient
     public function availability(string $token, array $payload): Response
     {
         return $this->client($token)->post('schedule/availability', $payload);
+    }
+
+    /**
+     * Internal transport for a persisted command. No automatic retries or new
+     * command IDs. The future outbox must reconcile any non-success.
+     */
+    public function reservationCommand(
+        string $token,
+        string $action,
+        array $payload,
+        ?string $reservationId = null,
+        ?array $currentRoute = null,
+    ): array {
+        StoReservationContract::assertToken($token);
+        $expected = StoReservationContract::command($action, $payload, $reservationId, $currentRoute);
+        $path = $action === 'hold' ? 'reservations' : 'reservations/'.$reservationId.'/'.$action;
+        return $this->reservationHttp(fn () => $this->client($token)->post($path, $payload), $expected);
+    }
+
+    /** Recover current state by known request UUID even if the hold response was lost. */
+    public function reservationStatus(string $token, string $connectionId, string $requestId, ?string $reservationId = null): array
+    {
+        StoReservationContract::assertToken($token);
+        $expected = StoReservationContract::lookup($connectionId, $requestId, $reservationId);
+        return $this->reservationHttp(
+            fn () => $reservationId === null
+                ? $this->client($token)->get('reservations', ['requestId' => $requestId])
+                : $this->client($token)->get('reservations/'.$reservationId),
+            $expected,
+        );
+    }
+
+    private function reservationHttp(Closure $send, array $expected): array
+    {
+        try {
+            $response = $send();
+        } catch (\Throwable) {
+            // Timeouts and broken connections may occur after STO commits.
+            // Do not append the original exception, which may contain secrets.
+            throw new StoReservationException('ambiguous', 'transport_failure');
+        }
+        return StoReservationContract::decode($response, $expected);
     }
 
     public function ping(string $connectionId, string $token): bool
