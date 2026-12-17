@@ -163,6 +163,100 @@ final class StoReservationOutbox
         }
     }
 
+    /** Internal selection policy, called under the locked stage-1 mutation. */
+    public function selectionAction(RepairRequest $request, array $availability, array $route): string
+    {
+        $this->assertRequestMutable($request);
+        $binding = $this->binding($request);
+        if (!$binding || $binding->remote_state === 'RELEASED') {
+            return 'hold';
+        }
+        $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
+        if ((int) $request->assigned_station_id !== (int) $binding->station_id
+            || $availability['connectionId'] !== $binding->connection_id) {
+            $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+        }
+        $previous = DB::table(self::COMMANDS)->where('binding_id', $binding->id)
+            ->whereIn('action', ['hold', 'rebook'])->where('status', 'delivered')->orderByDesc('revision')->first();
+        // STO rebook currently preserves operation identity, order and elapsed
+        // durations. Reject a changed operation plan before any local mutation;
+        // a future replacement flow will handle that case without orphaning it.
+        if (!$previous || self::decode($previous->payload)['availability']['operations'] !== $availability['operations']) {
+            $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
+        }
+        if (self::decode($binding->remote_route) == $route) {
+            $this->conflict('STO_RESERVATION_ROUTE_UNCHANGED');
+        }
+        return 'rebook';
+    }
+
+    /** Sanitized local journal status; caller has authorized and locked the
+     * request. No peer HTTP, no command payload, tokens or raw receipts. */
+    public function statusSnapshot(RepairRequest $request): array
+    {
+        $binding = $this->binding($request);
+        $base = ['revision' => $request->revision, 'enabled' => self::flowEnabled()];
+        if (!$binding) {
+            return $base + ['state' => 'none', 'remoteState' => null, 'route' => null, 'command' => null];
+        }
+        $command = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
+            ->orderByDesc('revision')->first();
+        $state = match ($command?->status) {
+            'pending' => 'pending',
+            'needs_review' => 'needs_review',
+            'delivered' => match ($binding->remote_state) {
+                'HELD' => 'held', 'CONFIRMED' => 'confirmed', 'RELEASED' => 'released',
+                default => 'needs_review',
+            },
+            default => 'needs_review',
+        };
+        $stationId = Station::query()->where('tenant_id', $request->tenant_id)
+            ->whereKey($binding->station_id)->value('uuid');
+        return $base + [
+            'state' => $state, 'stationId' => $stationId,
+            'remoteState' => $binding->remote_state,
+            'remoteRevision' => $binding->remote_revision === null ? null : (int) $binding->remote_revision,
+            'route' => self::decode($binding->remote_route),
+            'command' => $command ? [
+                'id' => $command->command_id, 'action' => $command->action,
+                'status' => $command->status, 'revision' => (int) $command->revision,
+            ] : null,
+        ];
+    }
+
+    public static function flowEnabled(): bool
+    {
+        return (bool) config('sto_integration.reservation_flow') && (bool) config('sto_integration.reservation_worker');
+    }
+
+    /** Use actual STO end time instead of the legacy norm-hour calculation
+     * for a verified current plan. If work changed but the slot is still the
+     * verified one, preserve its UTC start (including a 15-minute grid) when
+     * calculating a tentative local completion. */
+    public function verifiedTiming(RepairRequest $request): ?array
+    {
+        $binding = $this->binding($request);
+        if (!$binding || !in_array($binding->remote_state, ['HELD', 'CONFIRMED'], true)
+            || (int) $request->assigned_station_id !== (int) $binding->station_id) {
+            return null;
+        }
+        $route = self::decode($binding->remote_route);
+        try {
+            $this->assertDeliveredEffect($request, $binding, $binding->remote_state,
+                $binding->remote_state === 'HELD' ? ['hold', 'rebook'] : ['confirm'], false);
+            $this->assertRouteTime($request, $route);
+        } catch (ApiException) {
+            return null;
+        }
+        $matchesPlan = true;
+        try {
+            $this->assertCurrentPlacement($request, $binding);
+        } catch (ApiException) {
+            $matchesPlan = false;
+        }
+        return ['start' => $route['start'], 'end' => $route['end'], 'matchesPlan' => $matchesPlan];
+    }
+
     /**
      * Do not change the ARH stage until its preceding reservation effect is
      * verified. The hold survives stages 1–3, including every return for correction.
@@ -172,6 +266,14 @@ final class StoReservationOutbox
     {
         $binding = $this->binding($request);
         if (!$binding) {
+            // The global flow switch remains off until the complete lifecycle
+            // and UI are ready. When enabled, a connected station cannot
+            // advance stages 1–3 via the old unreserved route.
+            if (config('sto_integration.reservation_flow') && $request->stage->value >= RepairStage::ManagerRouting->value
+                && $request->stage->value <= RepairStage::CustomerApproval->value
+                && $to->value > $request->stage->value && !$this->genuinelyUnconnected($request)) {
+                $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+            }
             return;
         }
         $this->assertRequestMutable($request);

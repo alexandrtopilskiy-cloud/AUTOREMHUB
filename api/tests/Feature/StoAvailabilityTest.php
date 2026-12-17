@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Feature;
 
+use App\Enums\RepairStage;
+use App\Exceptions\ApiException;
 use App\Models\Organization;
 use App\Models\RepairRequest;
 use App\Models\RequestWork;
@@ -12,8 +14,12 @@ use App\Models\StoIntegration;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkType;
+use App\Services\RepairRequestService;
+use App\Services\StoReservationOutbox;
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request as ClientRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
@@ -199,5 +205,259 @@ final class StoAvailabilityTest extends TestCase
         }]);
         $this->postJson($this->path($f), $f['payload'])->assertStatus(409)->assertJsonPath('error.code', 'STO_STALE_PREVIEW');
         Http::assertSentCount(1);
+    }
+
+    private const RESERVATIONS = 'https://sto.test/api/integrations/v1/reservations';
+
+    private function reservationPath(array $f): string
+    {
+        return '/api/requests/'.$f['repair']->uuid.'/sto-reservation';
+    }
+
+    private function enableReservationFlow(): void
+    {
+        config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true]);
+    }
+
+    private function option(array $f): string
+    {
+        return $this->postJson($this->path($f), $f['payload'])->assertOk()->json('routes.0.selectionKey');
+    }
+
+    public function test_selection_persists_exact_route_and_revision_then_status_reports_verified_hold(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        // Connected STO offers a quarter-hour slot; legacy ARH remains on its
+        // existing half-hour entry grid for ordinary manual slots.
+        $f['payload']['from'] = CarbonImmutable::parse($f['payload']['from'])->addMinutes(15)->format('Y-m-d\TH:i:s.v\Z');
+        $peer = $this->response($f);
+        Sanctum::actingAs($f['manager']);
+        Http::fake([
+            self::PEER => Http::response($peer),
+            self::RESERVATIONS => function (ClientRequest $request) use ($f) {
+                $body = $request->data();
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1',
+                    'revision' => $body['revision'], 'state' => 'HELD', 'route' => $body['route'],
+                ]);
+            },
+        ]);
+        $key = $this->option($f);
+        $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/D', $key);
+        $requestBody = $f['payload'] + ['selectionKey' => $key];
+        $selection = $this->postJson($this->reservationPath($f), $requestBody)
+            ->assertStatus(202)->assertJsonPath('state', 'pending')->assertJsonPath('revision', 4)
+            ->assertJsonPath('selectedRoute.start', $peer['routes'][0]['start']);
+        $id = $selection->json('commandId');
+        $this->assertNotEmpty($id);
+        $this->assertStringNotContainsString('should-not-leak', $selection->getContent());
+
+        $row = DB::table('sto_reservation_outbox')->where('command_id', $id)->first();
+        $this->assertSame('hold', $row->action);
+        $this->assertSame('pending', $row->status);
+        $payload = json_decode($row->payload, true);
+        $this->assertSame(4, $payload['revision']);
+        $this->assertSame((string) $f['type']->id, $payload['availability']['operations'][0]['workTypeId']);
+        $this->assertSame('post-1', $payload['route']['segments'][0]['workplaceId']);
+        $this->assertArrayNotHasKey('selectionKey', $payload['route']);
+        $this->assertStringNotContainsString('should-not-leak', $row->payload);
+        Http::assertSentCount(2); // preview + refreshed preview, no reservation write
+
+        $repair = $f['repair']->refresh();
+        $this->assertSame(4, $repair->revision);
+        $this->assertSame(1, $repair->stage->value);
+        $this->assertSame(CarbonImmutable::parse($peer['routes'][0]['start'])->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i'), $repair->data['slot']);
+        $this->assertSame('', $repair->data['stationSlot']);
+        $status = $this->getJson($this->reservationPath($f))->assertOk()
+            ->assertJsonPath('state', 'pending')->assertJsonPath('route', null)
+            ->assertJsonPath('command.id', $id)->assertJsonPath('enabled', true);
+        $this->assertStringContainsString('no-store', (string) $status->headers->get('Cache-Control'));
+        $this->assertStringNotContainsString(str_repeat('z', 43), $status->getContent());
+        $this->postJson($this->reservationPath($f), $requestBody)
+            ->assertStatus(409)->assertJsonPath('error.code', 'STO_STALE_PREVIEW');
+        Http::assertSentCount(2);
+
+        $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')
+            ->assertJsonPath('remoteState', 'HELD')->assertJsonPath('remoteRevision', 4)
+            ->assertJsonPath('route.start', $peer['routes'][0]['start']);
+        app(StoReservationOutbox::class)->assertTransitionReady($repair, RepairStage::StationApproval);
+        // Actual route end, not the legacy norm-hour approximation (8 hours x 2).
+        app(RepairRequestService::class)->recalculatePlannedCompletion($repair);
+        $this->assertSame(CarbonImmutable::parse($peer['routes'][0]['end'])->getTimestamp(), $repair->planned_completion_at->getTimestamp());
+        $this->assertSame(1, $repair->refresh()->stage->value);
+        Http::assertSentCount(3);
+
+        config(['sto_integration.reservation_flow' => false, 'sto_integration.reservation_worker' => false]);
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')->assertJsonPath('enabled', false);
+    }
+
+    public function test_disabled_selection_and_connected_forward_gate_do_not_silently_fall_back(): void
+    {
+        $f = $this->fixture();
+        $g = $this->fixture(false);
+        Sanctum::actingAs($f['manager']);
+        Http::fake();
+        config(['sto_integration.reservation_flow' => false, 'sto_integration.reservation_worker' => false]);
+        $input = $f['payload'] + ['selectionKey' => str_repeat('a', 64)];
+        $this->postJson($this->reservationPath($f), $input)->assertStatus(503)
+            ->assertJsonPath('error.code', 'STO_RESERVATION_FLOW_DISABLED');
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'none')->assertJsonPath('enabled', false);
+        app(StoReservationOutbox::class)->assertTransitionReady($f['repair'], RepairStage::StationApproval);
+        config(['sto_integration.reservation_flow' => true]);
+        $this->postJson($this->reservationPath($f), $input)->assertStatus(503);
+        try {
+            app(StoReservationOutbox::class)->assertTransitionReady($f['repair'], RepairStage::StationApproval);
+            $this->fail('Connected request advanced without a hold');
+        } catch (ApiException $error) {
+            $this->assertSame('STO_RESERVATION_TRANSITION_REQUIRED', $error->errorCode);
+        }
+        app(StoReservationOutbox::class)->assertTransitionReady($g['repair'], RepairStage::StationApproval);
+        $this->assertSame(0, DB::table('sto_reservation_outbox')->count());
+        Http::assertNothingSent();
+    }
+
+    public function test_selection_and_status_are_manager_and_tenant_scoped(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $g = $this->fixture();
+        $input = $f['payload'] + ['selectionKey' => str_repeat('a', 64)];
+        Http::fake();
+        Sanctum::actingAs($f['customer']);
+        $this->postJson($this->reservationPath($f), $input)->assertForbidden();
+        $this->getJson($this->reservationPath($f))->assertForbidden();
+        Sanctum::actingAs($g['manager']);
+        $this->postJson($this->reservationPath($f), $input)->assertNotFound();
+        $this->getJson($this->reservationPath($f))->assertNotFound();
+        $f['manager']->forceFill(['access_rights' => ['requests.view']])->save();
+        Sanctum::actingAs($f['manager']);
+        $this->postJson($this->reservationPath($f), $input)->assertForbidden();
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'none');
+        $this->assertSame(0, DB::table('sto_reservation_outbox')->count());
+        Http::assertNothingSent();
+    }
+
+    public function test_option_changed_on_refreshed_preview_or_unknown_fields_cannot_enqueue(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $peer = $this->response($f);
+        $changed = $peer;
+        $changed['routes'][0]['segments'][0]['workplaceId'] = 'another-post';
+        Sanctum::actingAs($f['manager']);
+        Http::fake([self::PEER => Http::sequence()->push($peer)->push($changed)]);
+        $key = $this->option($f);
+        $input = $f['payload'] + ['selectionKey' => $key];
+        $this->postJson($this->reservationPath($f), $input + ['stationId' => $f['station']->uuid])->assertUnprocessable();
+        $this->postJson($this->reservationPath($f), $input)->assertStatus(409)->assertJsonPath('error.code', 'STO_SELECTION_CHANGED');
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $this->assertSame(0, DB::table('sto_reservation_outbox')->count());
+        Http::assertSentCount(2);
+    }
+
+    public function test_work_change_during_selection_preview_requires_refresh_without_creating_command(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $calls = 0;
+        Sanctum::actingAs($f['manager']);
+        Http::fake([self::PEER => function () use ($f, &$calls) {
+            if (++$calls === 2) {
+                $f['line']->forceFill(['quantity' => '3'])->save();
+            }
+            return Http::response($this->response($f));
+        }]);
+        $key = $this->option($f);
+        $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])
+            ->assertStatus(409)->assertJsonPath('error.code', 'STO_STALE_PREVIEW');
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $this->assertSame(0, DB::table('sto_reservation_outbox')->count());
+        Http::assertSentCount(2);
+    }
+
+    public function test_manager_rebook_selection_keeps_prior_verified_route_while_new_command_is_pending(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $first = $this->response($f);
+        $changed = $first;
+        $newStart = CarbonImmutable::parse($first['routes'][0]['start'])->addHour()->format('Y-m-d\TH:i:s.v\Z');
+        $newEnd = CarbonImmutable::parse($newStart)->addMinutes(45)->format('Y-m-d\TH:i:s.v\Z');
+        $changed['routes'][0]['start'] = $changed['routes'][0]['segments'][0]['start'] = $newStart;
+        $changed['routes'][0]['end'] = $changed['routes'][0]['segments'][0]['end'] = $newEnd;
+        $calls = 0;
+        Sanctum::actingAs($f['manager']);
+        Http::fake([
+            self::PEER => function () use ($first, $changed, &$calls) {
+                return Http::response(++$calls <= 2 ? $first : $changed);
+            },
+            self::RESERVATIONS.'*' => function (ClientRequest $request) use ($f) {
+                $body = $request->data();
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1',
+                    'revision' => $body['revision'], 'state' => 'HELD', 'route' => $body['route'],
+                ]);
+            },
+        ]);
+        $key = $this->option($f);
+        $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])->assertStatus(202);
+        $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        $f['payload']['revision'] = 4;
+        $key = $this->option($f);
+        $next = $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])
+            ->assertStatus(202)->assertJsonPath('revision', 5)->assertJsonPath('selectedRoute.start', $newStart);
+        $row = DB::table('sto_reservation_outbox')->where('command_id', $next->json('commandId'))->first();
+        $this->assertSame('rebook', $row->action);
+        $this->assertSame('hold-1', $row->reservation_id);
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'pending')
+            ->assertJsonPath('remoteState', 'HELD')->assertJsonPath('route.start', $first['routes'][0]['start']);
+        $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->count());
+        $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')->assertJsonPath('route.start', $newStart);
+        Http::assertSent(fn (ClientRequest $r) => $r->url() === self::RESERVATIONS.'/hold-1/rebook');
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+    }
+
+    public function test_changed_operation_plan_does_not_consume_revision_or_release_old_hold(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $first = $this->response($f);
+        $changed = $first;
+        $changed['routes'][0]['segments'][0]['durationMinutes'] = 46;
+        $changed['routes'][0]['segments'][0]['reservedMinutes'] = 60;
+        $changedEnd = CarbonImmutable::parse($changed['routes'][0]['start'])->addHour()->format('Y-m-d\TH:i:s.v\Z');
+        $changed['routes'][0]['end'] = $changed['routes'][0]['segments'][0]['end'] = $changedEnd;
+        $calls = 0;
+        Sanctum::actingAs($f['manager']);
+        Http::fake([
+            self::PEER => function () use ($first, $changed, &$calls) {
+                return Http::response(++$calls <= 2 ? $first : $changed);
+            },
+            self::RESERVATIONS => function (ClientRequest $request) use ($f) {
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1',
+                    'revision' => $request->data()['revision'], 'state' => 'HELD', 'route' => $request->data()['route'],
+                ]);
+            },
+        ]);
+        $key = $this->option($f);
+        $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])->assertStatus(202);
+        $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        $f['payload']['revision'] = 4;
+        $f['payload']['operations'][0]['durationMinutes'] = 46;
+        $key = $this->option($f);
+        $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])
+            ->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_OPERATION_SET_CHANGED');
+        $this->assertSame(4, $f['repair']->refresh()->revision);
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')
+            ->assertJsonPath('remoteRevision', 4)->assertJsonPath('route.end', $first['routes'][0]['end']);
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
+        Http::assertSentCount(5);
     }
 }

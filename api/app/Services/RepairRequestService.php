@@ -993,13 +993,20 @@ final class RepairRequestService
             return;
         }
 
+        $timing = app(StoReservationOutbox::class)->verifiedTiming($req);
+        if ($timing && $timing['matchesPlan']) {
+            $req->planned_completion_at = CarbonImmutable::parse($timing['end']);
+
+            return;
+        }
+
         if ($req->workLines()->whereNull('norm_hours')->exists()) {
             $req->planned_completion_at = null;
 
             return;
         }
 
-        $start = Input::localTime($slot);
+        $start = $timing ? CarbonImmutable::parse($timing['start']) : Input::localTime($slot);
 
         if ($start === null) {
             $req->planned_completion_at = null;
