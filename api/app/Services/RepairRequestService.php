@@ -238,7 +238,11 @@ final class RepairRequestService
                 throw new ApiException(409, 'REVISION_CONFLICT', 'Заявка уже изменена другим пользователем');
             }
 
+            $reservationOutbox = app(StoReservationOutbox::class);
+            $reservationOutbox->assertRequestMutable($req);
+            $from = $req->stage;
             $result = $change($req) ?? [];
+            $reservationOutbox->assertMutationResult($req, $from);
 
             $req->revision++;
             $req->save();
@@ -1712,6 +1716,7 @@ final class RepairRequestService
 
     private function moveToStage(RepairRequest $req, UserDto $userDto, RepairStage $to): void
     {
+        app(StoReservationOutbox::class)->assertTransitionReady($req, $to);
         $now = now();
 
         $req->periods()
