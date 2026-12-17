@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Services;
 
+use App\DTO\UserDto;
+use App\Enums\RepairStage;
 use App\Exceptions\ApiException;
 use App\Models\Organization;
 use App\Models\RepairRequest;
@@ -13,12 +15,14 @@ use App\Models\StoIntegration;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkType;
+use App\Services\RepairRequestService;
 use App\Services\StoReservationOutbox;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 final class StoReservationOutboxTest extends TestCase
@@ -31,6 +35,8 @@ final class StoReservationOutboxTest extends TestCase
     {
         config(['sto_integration.base_url' => 'https://sto.test/api/integrations/v1']);
         $tenant = Tenant::query()->create(['name' => 'Test STO outbox']);
+        $managerOrg = Organization::query()->create(['tenant_id' => $tenant->id, 'kind' => 'manager', 'name' => 'UK']);
+        $manager = User::factory()->manager()->create(['organization_id' => $managerOrg->id, 'access_rights' => ['requests.view', 'requests.manage']]);
         $customerOrg = Organization::query()->create(['tenant_id' => $tenant->id, 'kind' => 'customer', 'name' => 'Customer']);
         $stationOrg = Organization::query()->create(['tenant_id' => $tenant->id, 'kind' => 'station', 'name' => 'STO']);
         $customer = User::factory()->customer()->create(['organization_id' => $customerOrg->id]);
@@ -54,6 +60,8 @@ final class StoReservationOutboxTest extends TestCase
             'outgoing_token' => str_repeat('z', 43), 'remote_company_id' => 'sto-company-'.$tenant->id, 'active' => true,
         ])->save();
         $from = now()->utc()->addDays(2)->startOfDay()->addHours(9);
+        $localSlot = $from->copy()->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i');
+        $repair->forceFill(['data' => array_replace($repair->data, ['slot' => $localSlot, 'stationSlot' => ''])])->save();
         $start = $from->format('Y-m-d\TH:i:s.v\Z');
         $end = $from->copy()->addMinutes(45)->format('Y-m-d\TH:i:s.v\Z');
         $availability = [
@@ -68,7 +76,7 @@ final class StoReservationOutboxTest extends TestCase
         ]]];
         $receipt = ['version' => 1, 'connectionId' => $connection->connection_id, 'requestId' => $repair->uuid,
             'reservationId' => 'reservation-'.$tenant->id, 'revision' => 3, 'state' => 'HELD', 'route' => $route];
-        return compact('tenant', 'repair', 'type', 'connection', 'availability', 'route', 'receipt');
+        return compact('tenant', 'manager', 'repair', 'line', 'type', 'connection', 'availability', 'route', 'receipt');
     }
 
     private function outbox(): StoReservationOutbox
@@ -268,14 +276,14 @@ final class StoReservationOutboxTest extends TestCase
         $path = self::BASE.'/'.$f['receipt']['reservationId'].'/confirm';
         Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($confirmed)]);
         $this->assertSame(1, $this->outbox()->deliverDue());
-        $f['repair']->forceFill(['revision' => 4, 'stage' => 2])->save();
+        $f['repair']->forceFill(['revision' => 4, 'stage' => 3])->save();
         $id = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'confirm');
         $this->assertSame(1, $this->outbox()->deliverDue());
         Http::assertSent(fn (ClientRequest $request) => $request->url() === $path
             && $request->data()['commandId'] === $id && $request->data()['revision'] === 4);
         $this->assertSame('delivered', $this->row($id)->status);
         $this->assertSame('CONFIRMED', $this->binding($f)->remote_state);
-        $this->assertSame(2, $f['repair']->refresh()->stage->value);
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
     }
     public function test_expired_worker_lease_reclaims_same_durable_command(): void
     {
@@ -303,4 +311,151 @@ final class StoReservationOutboxTest extends TestCase
         Http::assertNothingSent();
     }
 
+
+    private function expectConflict(string $code, callable $call): void
+    {
+        try {
+            $call();
+            $this->fail('Expected STO conflict: '.$code);
+        } catch (ApiException $error) {
+            $this->assertSame($code, $error->errorCode);
+        }
+    }
+
+    public function test_pending_intent_fences_normal_mutate_and_stage_transition(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $called = false;
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW', function () use ($f, &$called): void {
+            app(RepairRequestService::class)->mutate(UserDto::fromUserModel($f['manager']), $f['repair']->uuid, 3, 'patch',
+                function () use (&$called): array {
+                    $called = true;
+                    return [];
+                });
+        });
+        $this->assertFalse($called);
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval));
+    }
+
+    public function test_held_reservation_survives_station_review_and_return_to_manager(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        Http::fake([self::BASE => Http::response($f['receipt'])]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval);
+        // 1 -> 2 and 2 -> 1 increment the ARH revision without altering the hold.
+        $f['repair']->forceFill(['stage' => 2, 'revision' => 4])->save();
+        $this->expectConflict('STO_STALE_REQUEST',
+            fn () => $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release'));
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::ManagerRouting);
+        $f['repair']->forceFill(['stage' => 1, 'revision' => 5])->save();
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(3, (int) $this->binding($f)->remote_revision);
+        Http::assertSentCount(1);
+    }
+
+    public function test_return_to_draft_requires_verified_release(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $released = array_replace($f['receipt'], ['revision' => 4, 'state' => 'RELEASED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/release';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($released)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::Draft));
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::Draft);
+        $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval));
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+    }
+
+    public function test_hold_survives_direct_manager_to_customer_and_confirms_only_on_customer_acceptance(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $confirmed = array_replace($f['receipt'], ['revision' => 4, 'state' => 'CONFIRMED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/confirm';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($confirmed)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::CustomerApproval);
+        $f['repair']->forceFill(['revision' => 4, 'stage' => 2])->save();
+        $this->expectConflict('STO_STALE_REQUEST',
+            fn () => $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'confirm'));
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::CustomerApproval);
+        $f['repair']->forceFill(['stage' => 3])->save();
+        $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::WaitingVehicle));
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'confirm');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::WaitingVehicle);
+        $f['repair']->forceFill(['stage' => 4, 'revision' => 5])->save();
+        $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::ManagerRouting));
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::RepairInProgress);
+        Http::assertSentCount(2);
+    }
+
+    public static function rebookTransitions(): array
+    {
+        return [
+            'manager changes time' => [1, RepairStage::StationApproval],
+            'station changes time' => [2, RepairStage::CustomerApproval],
+            'customer changes time' => [3, RepairStage::ManagerRouting],
+        ];
+    }
+
+    #[DataProvider('rebookTransitions')]
+    public function test_time_change_rebooks_held_capacity_without_releasing_it(int $stage, RepairStage $target): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $moved = $f['route'];
+        $start = (new \DateTimeImmutable($moved['start']))->modify('+1 hour');
+        $end = $start->modify('+45 minutes');
+        $moved['start'] = $moved['segments'][0]['start'] = $start->format('Y-m-d\TH:i:s.v\Z');
+        $moved['end'] = $moved['segments'][0]['end'] = $end->format('Y-m-d\TH:i:s.v\Z');
+        $receipt = array_replace($f['receipt'], ['revision' => 4, 'route' => $moved]);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/rebook';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($receipt)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $slot = $start->setTimezone(new \DateTimeZone((string) config('sto.service_timezone')))->format('Y-m-d\TH:i');
+        $f['repair']->forceFill(['stage' => $stage, 'revision' => 4, 'data' => array_replace($f['repair']->data, ['slot' => $slot])])->save();
+        $this->expectConflict('STO_RESERVATION_SLOT_CHANGED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], $target));
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'rebook', $f['availability'], $moved);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->outbox()->assertTransitionReady($f['repair'], $target);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
+        Http::assertSentCount(2);
+    }
+
+    public function test_held_snapshot_cannot_approve_changed_time_quantity_or_station(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        Http::fake([self::BASE => Http::response($f['receipt'])]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $data = $f['repair']->data;
+        $f['repair']->data = array_replace($data, ['slot' => '2027-01-01T10:00']);
+        $this->expectConflict('STO_RESERVATION_SLOT_CHANGED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval));
+        $f['repair']->data = $data;
+        $f['line']->forceFill(['quantity' => '3'])->save();
+        $this->expectConflict('STO_WORK_SET_CHANGED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval));
+        $f['repair']->assigned_station_id = null;
+        $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED',
+            fn () => $this->outbox()->assertMutationResult($f['repair'], RepairStage::ManagerRouting));
+        Http::assertSentCount(1);
+    }
 }

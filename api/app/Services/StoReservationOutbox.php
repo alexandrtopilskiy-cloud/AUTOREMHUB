@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Enums\OrganizationKind;
+use App\Enums\RepairStage;
 use App\Exceptions\ApiException;
 use App\Exceptions\StoReservationException;
 use App\Models\RepairRequest;
 use App\Models\Station;
 use App\Models\StoIntegration;
 use App\Models\WorkType;
+use DateTimeImmutable;
+use DateTimeZone;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -23,6 +26,16 @@ final class StoReservationOutbox
     private const COMMANDS = 'sto_reservation_outbox';
 
     public function __construct(private readonly StoIntegrationApiClient $client) {}
+
+    private static function allowedStage(string $action, int $stage): bool
+    {
+        return in_array($stage, match ($action) {
+            'hold', 'release' => [1],
+            'rebook' => [1, 2, 3],
+            'confirm' => [3],
+            default => [],
+        }, true);
+    }
 
     private function conflict(string $code): never
     {
@@ -74,6 +87,146 @@ final class StoReservationOutbox
         }
     }
 
+
+    /**
+     * Caller holds the repair request row lock (same order as enqueue/complete).
+     * No new binding for legacy requests: the write flow is not activated here.
+     */
+    public function assertRequestMutable(RepairRequest $request): void
+    {
+        $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->first();
+        if ($binding && DB::table(self::COMMANDS)->where('binding_id', $binding->id)
+            ->where('status', '<>', 'delivered')->exists()) {
+            $this->conflict('STO_RESERVATION_PENDING_OR_REVIEW');
+        }
+    }
+
+    /**
+     * Fence changes which could abandon a verified reservation or consume the
+     * request revision of a delivered terminal command before its transition.
+     * Ordinary work/time edits while HELD may be reconciled by rebooking.
+     */
+    public function assertMutationResult(RepairRequest $request, RepairStage $from): void
+    {
+        $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->first();
+        if (!$binding) {
+            return;
+        }
+        if (in_array($binding->remote_state, ['HELD', 'CONFIRMED'], true)
+            && (int) $request->assigned_station_id !== (int) $binding->station_id) {
+            $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+        }
+        if (in_array($from, [RepairStage::ManagerRouting, RepairStage::StationApproval, RepairStage::CustomerApproval], true)
+            && $from === $request->stage
+            && (int) $binding->remote_revision === $request->revision
+            && in_array($binding->remote_state, ['CONFIRMED', 'RELEASED'], true)) {
+            $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+        }
+    }
+
+    /**
+     * Do not change the ARH stage until its preceding reservation effect is
+     * verified. The hold survives stages 1–3, including estimate review.
+     * Confirm only on 3 -> 4; release for 1 -> 0, or explicit reassignment.
+     */
+    public function assertTransitionReady(RepairRequest $request, RepairStage $to): void
+    {
+        $binding = DB::table(self::BINDINGS)->where('repair_request_id', $request->id)->first();
+        if (!$binding) {
+            return;
+        }
+        $this->assertRequestMutable($request);
+        $from = $request->stage;
+
+        if ($from->value >= RepairStage::WaitingVehicle->value) {
+            if ($to->value < RepairStage::WaitingVehicle->value) {
+                $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+            }
+            return;
+        }
+
+        if ($from === RepairStage::Draft) {
+            // A released identity remains historical until a new reservation
+            // cycle is supported; routing back to stage 1 does not book time.
+            return;
+        }
+
+        if ((int) $request->assigned_station_id !== (int) $binding->station_id) {
+            $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+        }
+
+        if ($from === RepairStage::StationApproval && $to === RepairStage::ManagerRouting) {
+            if ($binding->remote_state !== 'HELD') {
+                $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+            }
+            return;
+        }
+
+        if ($to === RepairStage::Draft) {
+            $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], true);
+            return;
+        }
+
+        if (in_array($to, [RepairStage::ManagerRouting, RepairStage::StationApproval, RepairStage::CustomerApproval], true)) {
+            // A return to UK for estimate review does not itself invalidate a
+            // hold. Its saved work snapshot and time must still match.
+            $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
+        } elseif ($from === RepairStage::CustomerApproval && $to === RepairStage::WaitingVehicle) {
+            $this->assertDeliveredEffect($request, $binding, 'CONFIRMED', ['confirm'], true);
+        } else {
+            $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+        }
+
+        $connection = $this->currentConnection($request);
+        if (!$connection || $connection->connection_id !== $binding->connection_id) {
+            $this->conflict('STO_CONNECTION_UNAVAILABLE');
+        }
+        $this->assertCurrentPlacement($request, $binding);
+    }
+
+    private function assertDeliveredEffect(RepairRequest $request, object $binding, string $state, array $actions, bool $currentRevision): void
+    {
+        if ($binding->remote_state !== $state || $binding->remote_reservation_id === null
+            || ($currentRevision && (int) $binding->remote_revision !== $request->revision)
+            || (int) $binding->remote_revision > $request->revision
+            || !DB::table(self::COMMANDS)->where('binding_id', $binding->id)
+                ->where('revision', $binding->remote_revision)->whereIn('action', $actions)
+                ->where('status', 'delivered')->exists()) {
+            $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+        }
+    }
+
+    private function workSnapshotHash(RepairRequest $request): string
+    {
+        $lines = $request->workLines()->orderBy('id')->get(['uuid', 'work_type_id', 'quantity', 'norm_hours']);
+        return hash('sha256', self::encode($lines->map(static fn ($line): array => [
+            $line->uuid, (string) $line->work_type_id, (string) $line->quantity,
+            $line->norm_hours === null ? null : (string) $line->norm_hours,
+        ])->all()));
+    }
+
+    private function assertRouteTime(RepairRequest $request, array $route): void
+    {
+        $slot = (string) (($request->data['stationSlot'] ?? '') ?: ($request->data['slot'] ?? ''));
+        $start = DateTimeImmutable::createFromFormat('!Y-m-d\TH:i', $slot, new DateTimeZone((string) config('sto.service_timezone')));
+        if ($start === false || $start->format('Y-m-d\TH:i') !== $slot
+            || $start->getTimestamp() * 1000 !== StoAvailabilityContract::utcMillis($route['start'] ?? null)) {
+            $this->conflict('STO_RESERVATION_SLOT_CHANGED');
+        }
+    }
+
+    private function assertCurrentPlacement(RepairRequest $request, object $binding): void
+    {
+        $placement = DB::table(self::COMMANDS)->where('binding_id', $binding->id)
+            ->whereIn('action', ['hold', 'rebook'])->where('status', 'delivered')
+            ->orderByDesc('revision')->first();
+        if (!$placement || $placement->work_snapshot_hash !== $this->workSnapshotHash($request)) {
+            $this->conflict('STO_WORK_SET_CHANGED');
+        }
+        $this->assertCatalog($request, self::decode($placement->payload)['availability']);
+        $this->assertRouteTime($request, self::decode($binding->remote_route));
+    }
+
     /**
      * Persist intent under the same request row lock as normal ARH mutations.
      * The trusted caller supplies server-derived availability/selected route
@@ -93,7 +246,7 @@ final class StoReservationOutbox
                 ->lock(RepairRequest::ROW_LOCK)->firstOrFail();
             $stage = $request->stage->value;
             if ($request->revision !== $revision
-                || !in_array($stage, match ($action) { 'hold', 'rebook' => [1], 'confirm' => [2], 'release' => [1, 2] }, true)) {
+                || !self::allowedStage($action, $stage)) {
                 $this->conflict('STO_STALE_REQUEST');
             }
             $connection = $this->currentConnection($request);
@@ -135,12 +288,17 @@ final class StoReservationOutbox
             }
             // Strict shape and complete operation/route validation, even before the first DB write.
             StoReservationContract::command($action, $payload, $reservationId, $currentRoute);
+            $workSnapshotHash = null;
             if ($placement) {
                 $this->assertCatalog($request, $availability);
+                $this->assertRouteTime($request, $route);
+                $workSnapshotHash = $this->workSnapshotHash($request);
+            } elseif ($action === 'confirm') {
+                $this->assertCurrentPlacement($request, $binding);
             }
             $hash = hash('sha256', self::encode([$action, $reservationId, $payload, $currentRoute]));
             if ($previous) {
-                if ($previous->intent_hash !== $hash) {
+                if ($previous->intent_hash !== $hash || $previous->work_snapshot_hash !== $workSnapshotHash) {
                     $this->conflict('STO_COMMAND_CONFLICT');
                 }
                 return $previous->command_id;
@@ -158,7 +316,8 @@ final class StoReservationOutbox
                 'command_id' => $commandId, 'binding_id' => $bindingId, 'action' => $action, 'revision' => $revision,
                 'source_stage' => $stage, 'reservation_id' => $reservationId,
                 'payload' => self::encode($payload), 'current_route' => $currentRoute === null ? null : self::encode($currentRoute),
-                'intent_hash' => $hash, 'status' => 'pending', 'next_attempt_at' => now(),
+                'intent_hash' => $hash, 'work_snapshot_hash' => $workSnapshotHash,
+                'status' => 'pending', 'next_attempt_at' => now(),
                 'created_at' => now(), 'updated_at' => now(),
             ]);
             return $commandId;
@@ -190,15 +349,22 @@ final class StoReservationOutbox
     {
         if (!$request || $request->uuid !== $binding->request_uuid || (int) $request->tenant_id !== (int) $binding->tenant_id
             || (int) $request->assigned_station_id !== (int) $binding->station_id
-            || $request->revision !== (int) $command->revision || $request->stage->value !== (int) $command->source_stage) {
+            || $request->revision !== (int) $command->revision || $request->stage->value !== (int) $command->source_stage
+            || !self::allowedStage($command->action, $request->stage->value)) {
             return false;
         }
-        if (in_array($command->action, ['hold', 'rebook'], true)) {
-            try {
+        try {
+            if (in_array($command->action, ['hold', 'rebook'], true)) {
                 $this->assertCatalog($request, $payload['availability']);
-            } catch (\Throwable) {
-                return false;
+                $this->assertRouteTime($request, $payload['route']);
+                if ($command->work_snapshot_hash !== $this->workSnapshotHash($request)) {
+                    return false;
+                }
+            } elseif ($command->action === 'confirm') {
+                $this->assertCurrentPlacement($request, $binding);
             }
+        } catch (\Throwable) {
+            return false;
         }
         $connection = $this->currentConnection($request);
         return $connection && $connection->connection_id === $binding->connection_id;
