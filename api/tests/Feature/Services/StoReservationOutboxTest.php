@@ -17,6 +17,7 @@ use App\Models\User;
 use App\Models\WorkType;
 use App\Services\RepairRequestService;
 use App\Services\StoReservationOutbox;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Support\Facades\DB;
@@ -509,5 +510,214 @@ final class StoReservationOutboxTest extends TestCase
         $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED',
             fn () => $this->outbox()->assertMutationResult($f['repair'], RepairStage::ManagerRouting));
         Http::assertSentCount(1);
+    }
+
+    public function test_new_cycle_after_draft_keeps_history_and_retries_only_exact_new_command(): void
+    {
+        $f = $this->fixture();
+        $firstId = $this->enqueue($f);
+        $released = array_replace($f['receipt'], ['revision' => 4, 'state' => 'RELEASED']);
+        $second = array_replace($f['receipt'], ['reservationId' => 'second-'.$f['tenant']->id, 'revision' => 6]);
+        $posts = [];
+        Http::fake(function (ClientRequest $request) use ($f, $released, $second, &$posts) {
+            if ($request->method() === 'GET') {
+                return Http::response($released);
+            }
+            if (str_ends_with($request->url(), '/release')) {
+                return Http::response($released);
+            }
+            if ($request->data()['revision'] === 3) {
+                return Http::response($f['receipt']);
+            }
+            $posts[] = $request->data();
+            if (count($posts) === 1) {
+                throw new \RuntimeException('timeout before new hold');
+            }
+            return Http::response($second);
+        });
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $original = $this->binding($f);
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $releaseId = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::Draft);
+        $f['repair']->forceFill(['stage' => 0, 'revision' => 5])->save();
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::ManagerRouting);
+        $f['repair']->forceFill(['stage' => 1, 'revision' => 6])->save();
+        $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval));
+        $id = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 6, 'hold', $f['availability'], $f['route']);
+        $this->assertSame($id, $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 6, 'hold', $f['availability'], $f['route']));
+        $this->assertNotSame((int) $original->id, (int) $this->row($id)->binding_id);
+        $this->assertSame((int) $f['repair']->id, (int) $this->row($id)->repair_request_id);
+
+        // A second binding with unknown remote state is live, not historical.
+        $duplicate = (array) DB::table('sto_request_reservations')->where('id', $this->row($id)->binding_id)->first();
+        unset($duplicate['id']);
+        try {
+            DB::transaction(fn () => DB::table('sto_request_reservations')->insert($duplicate));
+            $this->fail('Second live cycle accepted by database');
+        } catch (QueryException $error) {
+            $this->assertStringContainsString('sto_res_one_live_request', $error->getMessage());
+        }
+
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('pending', $this->row($id)->status);
+        // Lookup reported the exact known RELEASED cycle. Retry the same UUID.
+        DB::table('sto_reservation_outbox')->where('command_id', $id)->update(['next_attempt_at' => now()->subSecond()]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertCount(2, $posts);
+        $this->assertSame($posts[0], $posts[1]);
+        $this->assertSame($id, $posts[0]['commandId']);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame('delivered', $this->row($releaseId)->status);
+        $this->assertSame((int) $original->id, (int) $this->row($firstId)->binding_id);
+        $historical = DB::table('sto_request_reservations')->where('id', $original->id)->first();
+        $this->assertSame('RELEASED', $historical->remote_state);
+        $this->assertSame($released['reservationId'], $historical->remote_reservation_id);
+        $this->assertSame(4, (int) $historical->remote_revision);
+        $live = DB::table('sto_request_reservations')->where('id', $this->row($id)->binding_id)->first();
+        $this->assertSame('HELD', $live->remote_state);
+        $this->assertSame($second['reservationId'], $live->remote_reservation_id);
+        $this->outbox()->assertTransitionReady($f['repair'], RepairStage::StationApproval);
+    }
+
+    private function alternateStation(array $f, bool $connected): array
+    {
+        $org = Organization::query()->create(['tenant_id' => $f['tenant']->id, 'kind' => 'station', 'name' => 'New STO']);
+        $station = Station::factory()->create(['tenant_id' => $f['tenant']->id, 'organization_id' => $org->id]);
+        $connection = null;
+        if ($connected) {
+            $connection = new StoIntegration();
+            $connection->forceFill([
+                'tenant_id' => $f['tenant']->id, 'organization_id' => $org->id,
+                'connection_id' => (string) Str::uuid(), 'incoming_token_hash' => hash('sha256', Str::random(43)),
+                'outgoing_token' => str_repeat('y', 43), 'remote_company_id' => 'new-company-'.$f['tenant']->id, 'active' => true,
+            ])->save();
+        }
+        return [$station, $connection];
+    }
+
+    public static function reassignmentTargets(): array
+    {
+        return ['connected' => [true], 'unconnected' => [false]];
+    }
+
+    #[DataProvider('reassignmentTargets')]
+    public function test_switch_station_only_after_verified_release_then_preserve_history(bool $connected): void
+    {
+        $f = $this->fixture();
+        [$station, $connection] = $this->alternateStation($f, $connected);
+        $firstId = $this->enqueue($f);
+        $release = array_replace($f['receipt'], ['revision' => 4, 'state' => 'RELEASED']);
+        $newReceipt = array_replace($f['receipt'], [
+            'connectionId' => $connection?->connection_id, 'revision' => 5,
+            'reservationId' => 'new-station-'.$f['tenant']->id,
+        ]);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/release';
+        Http::fake(function (ClientRequest $request) use ($f, $release, $path, $newReceipt) {
+            if ($request->url() === $path) {
+                $this->assertTrue($request->hasHeader('Authorization', 'Bearer '.str_repeat('z', 43)));
+                return Http::response($release);
+            }
+            if ($request->data()['revision'] === 3) {
+                return Http::response($f['receipt']);
+            }
+            $this->assertTrue($request->hasHeader('Authorization', 'Bearer '.str_repeat('y', 43)));
+            return Http::response($newReceipt);
+        });
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $change = static function (RepairRequest $req) use ($station): array {
+            $req->assigned_station_id = $station->id;
+            return [];
+        };
+        $service = app(RepairRequestService::class);
+        $actor = UserDto::fromUserModel($f['manager']);
+        $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED',
+            fn () => $service->mutate($actor, $f['repair']->uuid, 3, 'patch', $change));
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $initialStation = $f['repair']->assigned_station_id;
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW',
+            fn () => $service->mutate($actor, $f['repair']->uuid, 4, 'patch', $change));
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+            fn () => $service->mutate($actor, $f['repair']->uuid, 4, 'patch', static fn () => []));
+        $saved = $service->mutate($actor, $f['repair']->uuid, 4, 'patch', $change);
+        $this->assertSame(5, $saved->revision);
+        $this->assertSame((int) $station->id, (int) $saved->assigned_station_id);
+
+        if ($connected) {
+            $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+                fn () => $this->outbox()->assertTransitionReady($saved, RepairStage::StationApproval));
+            $connection->forceFill(['active' => false])->save();
+            $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+                fn () => $this->outbox()->assertTransitionReady($saved, RepairStage::StationApproval));
+            $connection->forceFill(['active' => true])->save();
+            $availability = array_replace($f['availability'], ['connectionId' => $connection->connection_id]);
+            $newId = $this->outbox()->enqueue($f['tenant']->id, $saved->uuid, 5, 'hold', $availability, $f['route']);
+            $this->assertSame(1, $this->outbox()->deliverDue());
+            $newBinding = DB::table('sto_request_reservations')->where('id', $this->row($newId)->binding_id)->first();
+            $this->assertSame($connection->connection_id, $newBinding->connection_id);
+            $this->assertSame((int) $station->id, (int) $newBinding->station_id);
+            $this->assertSame('HELD', $newBinding->remote_state);
+            Http::assertSentCount(3);
+        } else {
+            // A station with no connection row keeps the existing workflow.
+            Http::assertSentCount(2);
+        }
+        $this->outbox()->assertTransitionReady($saved, RepairStage::StationApproval);
+        $old = DB::table('sto_request_reservations')->where('id', $this->row($firstId)->binding_id)->first();
+        $this->assertSame('RELEASED', $old->remote_state);
+        $this->assertSame((int) $initialStation, (int) $old->station_id);
+        $this->assertSame($f['connection']->connection_id, $old->connection_id);
+    }
+
+    public function test_released_but_unresolved_cycle_still_fences_a_new_cycle(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $release = array_replace($f['receipt'], ['revision' => 4, 'state' => 'RELEASED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/release';
+        Http::fake([
+            self::BASE => Http::response($f['receipt']),
+            $path => function () use ($f, $release) {
+                $f['repair']->forceFill(['revision' => 5])->save();
+                return Http::response($release);
+            },
+        ]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $releaseId = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('RELEASED', $this->binding($f)->remote_state);
+        $this->assertSame('needs_review', $this->row($releaseId)->status);
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW',
+            fn () => $this->outbox()->assertRequestMutable($f['repair']->refresh()));
+        $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED',
+            fn () => $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 5, 'hold', $f['availability'], $f['route']));
+        $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->count());
+    }
+
+    public function test_new_hold_cannot_reuse_a_released_remote_identity(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $release = array_replace($f['receipt'], ['revision' => 4, 'state' => 'RELEASED']);
+        $divergent = array_replace($f['receipt'], ['revision' => 5]);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/release';
+        Http::fake([self::BASE => Http::sequence()->push($f['receipt'])->push($divergent), $path => Http::response($release)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['revision' => 5])->save();
+        $id = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 5, 'hold', $f['availability'], $f['route']);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->row($id)->status);
+        $this->assertSame('remote_diverged', $this->row($id)->last_error_code);
+        $this->assertNull(DB::table('sto_request_reservations')->where('id', $this->row($id)->binding_id)->value('remote_reservation_id'));
+        $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->where('remote_state', 'RELEASED')->count());
     }
 }
