@@ -22,10 +22,69 @@ final class StoAvailabilityService
     /** Read-only preview for the persisted stage-1 request. No booking or lifecycle changes. */
     public function preview(User $user, string $uuid, int $revision, array $input): array
     {
+        [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input);
+        if ($result === null) {
+            return ['state' => 'unconnected', 'revision' => $revision, 'stationId' => $snapshot['stationId']];
+        }
+        // The key identifies the exact sanitized option, not its list index
+        // or merely its start time. It is not an authorization credential.
+        $result['routes'] = array_map(static fn (array $route): array =>
+            $route + ['selectionKey' => self::routeKey($route)], $result['routes']);
+
+        return ['state' => 'connected', 'revision' => $revision, 'stationId' => $snapshot['stationId']] + $result;
+    }
+
+    /** Read-only fresh availability, followed by exact selection matching.
+     * Return only server-derived placement, never credentials to the caller. */
+    public function prepareSelection(User $user, string $uuid, int $revision, array $input): array
+    {
+        [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input);
+        if ($result === null) {
+            throw new ApiException(409, 'STO_STATION_UNCONNECTED', 'Для неподключённой СТО используется обычный выбор времени.');
+        }
+        foreach ($result['routes'] as $route) {
+            if (hash_equals(self::routeKey($route), $input['selectionKey'])) {
+                return ['availability' => $snapshot['payload'], 'route' => $route,
+                    'fingerprint' => self::fingerprint($snapshot)];
+            }
+        }
+        throw new ApiException(409, 'STO_SELECTION_CHANGED', 'Выбранный маршрут изменился. Получите доступное время повторно.');
+    }
+
+    /** Called under the request row lock. Rebuild local authorization,
+     * catalog, station and work snapshot without any peer HTTP. */
+    public function assertSelectionCurrent(User $user, string $uuid, int $revision, array $input, array $selection): void
+    {
+        $current = $this->snapshot($user, $uuid, $revision, $input);
+        if (!hash_equals($selection['fingerprint'], self::fingerprint($current))) {
+            throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
+        }
+    }
+
+    private static function routeKey(array $route): string
+    {
+        return hash('sha256', json_encode([
+            $route['start'], $route['end'],
+            array_map(static fn (array $segment): array => [
+                $segment['operationId'], $segment['workplaceId'], $segment['start'], $segment['end'],
+                $segment['durationMinutes'], $segment['reservedMinutes'],
+            ], $route['segments']),
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    private static function fingerprint(array $snapshot): string
+    {
+        // Internal comparison only; the secret-containing snapshot never
+        // becomes part of a public response or a persisted command.
+        return hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR));
+    }
+
+    private function queryPreview(User $user, string $uuid, int $revision, array $input): array
+    {
         StoAvailabilityContract::validateHorizon($input['from'], $input['to']);
         $before = $this->snapshot($user, $uuid, $revision, $input);
         if ($before['payload'] === null) {
-            return ['state' => 'unconnected', 'revision' => $revision, 'stationId' => $before['stationId']];
+            return [$before, null];
         }
 
         StoAvailabilityContract::assertPayloadSize($before['payload']);
@@ -44,7 +103,7 @@ final class StoAvailabilityService
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
 
-        return ['state' => 'connected', 'revision' => $revision, 'stationId' => $before['stationId']] + $result;
+        return [$before, $result];
     }
 
     private function snapshot(User $user, string $uuid, int $revision, array $input): array
@@ -81,7 +140,7 @@ final class StoAvailabilityService
             throw new ApiException(409, 'STO_CONNECTION_UNAVAILABLE', 'Подключение СТО недоступно.');
         }
 
-        $lines = $request->workLines()->orderBy('id')->limit(51)->get(['uuid', 'work_type_id']);
+        $lines = $request->workLines()->orderBy('id')->limit(51)->get(['uuid', 'work_type_id', 'quantity', 'norm_hours']);
         if ($lines->isEmpty() || $lines->count() > 50) {
             throw new ApiException(422, 'STO_PLANNING_LIMIT', 'Для планирования сохраните от 1 до 50 работ.');
         }
@@ -136,6 +195,10 @@ final class StoAvailabilityService
 
         return [
             'stationId' => $station->uuid, 'token' => $token,
+            'workSnapshot' => $lines->map(static fn ($line): array => [
+                $line->uuid, (string) $line->work_type_id, (string) $line->quantity,
+                $line->norm_hours === null ? null : (string) $line->norm_hours,
+            ])->all(),
             'payload' => [
                 'connectionId' => $connection->connection_id,
                 'from' => $input['from'], 'to' => $input['to'], 'limit' => (int) ($input['limit'] ?? 10),

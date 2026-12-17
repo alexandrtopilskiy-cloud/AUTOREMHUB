@@ -1,0 +1,35 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Support;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+
+final class StoPlanningInput
+{
+    /** Shared strict planning envelope; selection adds exactly one opaque option key. */
+    public static function validated(Request $request, bool $selection = false): array
+    {
+        $allowed = ['revision', 'from', 'to', 'limit', 'operations'];
+        $rules = [
+            'from' => ['required', 'string', 'max:32'],
+            'to' => ['required', 'string', 'max:32'],
+            'limit' => ['sometimes', 'integer', 'min:1', 'max:20'],
+            'operations' => ['sometimes', 'array', 'max:50'],
+            'operations.*' => ['required', 'array:operationId,durationMinutes,dependsOn'],
+            'operations.*.operationId' => ['required', 'uuid'],
+            'operations.*.durationMinutes' => ['required', 'integer', 'min:1', 'max:1440'],
+            'operations.*.dependsOn' => ['sometimes', 'array', 'max:50'],
+            'operations.*.dependsOn.*' => ['required', 'uuid'],
+        ];
+        if ($selection) {
+            $allowed[] = 'selectionKey';
+            $rules['selectionKey'] = ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'];
+        }
+        ApiInput::only($request, $allowed);
+        $revision = ApiInput::revision($request);
+        return [$revision, Validator::make($request->json()->all(), $rules)->validate()];
+    }
+}

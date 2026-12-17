@@ -101,6 +101,10 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function (): void {
 
         Route::post('/{id}/sto-availability', \App\Http\Controllers\StoAvailabilityController::class)
             ->whereUuid('id')->middleware('throttle:20,1')->name('sto-availability');
+        Route::post('/{id}/sto-reservation', [\App\Http\Controllers\StoReservationSelectionController::class, 'select'])
+            ->whereUuid('id')->middleware('throttle:20,1')->name('sto-reservation.select');
+        Route::get('/{id}/sto-reservation', [\App\Http\Controllers\StoReservationSelectionController::class, 'status'])
+            ->whereUuid('id')->middleware('throttle:60,1')->name('sto-reservation.status');
         Route::get('/{id}', [RepairRequestController::class, 'show'])->name('show');
         Route::patch('/{id}', [RepairRequestController::class, 'update'])->name('update');
         Route::delete('/{id}', [RepairRequestController::class, 'destroy'])->name('destroy');
