@@ -290,4 +290,40 @@ final class StoRevocationServiceTest extends TestCase
         $a->forceFill(['active' => false, 'revoked_at' => now()])->save();
         $this->getJson($url, ['Authorization' => 'Bearer '.$token])->assertUnauthorized();
     }
+
+    public function test_work_groups_are_distinct_pairs_and_work_types_can_be_filtered(): void
+    {
+        $token = str_repeat('a', 43);
+        $a = $this->connection($token);
+        $b = $this->connection(str_repeat('b', 43));
+        $create = fn ($row, $code, $group, $active = true, $archived = null) =>
+            \App\Models\WorkType::query()->create([
+                'tenant_id' => $row->tenant_id, 'name' => $code, 'code' => $code,
+                'group_code' => substr($code, 0, 2), 'group_name' => $group,
+                'active' => $active, 'archived_at' => $archived,
+            ]);
+        $first = $create($a, 'LG-00001', 'Кузов');
+        $second = $create($a, 'LG-00002', 'Кузов');
+        $create($a, 'LG-00003', 'Двигатель');
+        $create($a, 'LG-00004', 'Шиномонтаж', false);
+        $create($a, 'LG-00005', 'Салон', true, now());
+        $create($b, 'LG-00001', 'Электрика');
+        $headers = ['Authorization' => 'Bearer '.$token];
+        $groups = '/api/integrations/v1/catalog/work-groups';
+        $this->getJson($groups)->assertUnauthorized();
+        $response = $this->getJson($groups, $headers)->assertOk()->assertJsonCount(2, 'items');
+        $response->assertJsonFragment(['groupCode' => 'LG', 'groupName' => 'Кузов'])
+            ->assertJsonFragment(['groupCode' => 'LG', 'groupName' => 'Двигатель']);
+        $works = '/api/integrations/v1/catalog/work-types';
+        $filter = http_build_query(['groupCode' => 'LG', 'groupName' => 'Кузов']);
+        $this->getJson($works.'?'.$filter, $headers)
+            ->assertOk()->assertJsonCount(2, 'items')
+            ->assertJsonPath('items.0.id', (string) $first->id)
+            ->assertJsonPath('items.1.id', (string) $second->id);
+        $this->getJson($works.'?groupCode=LG', $headers)->assertUnprocessable();
+        $this->getJson($works.'?'.$filter.'&after='.$first->id, $headers)
+            ->assertOk()->assertJsonCount(1, 'items')->assertJsonPath('items.0.id', (string) $second->id);
+        $a->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        $this->getJson($groups, $headers)->assertUnauthorized();
+    }
 }

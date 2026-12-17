@@ -67,6 +67,9 @@ Route::post('/integrations/v1/connections/{connectionId}/revoke', [\App\Http\Con
 Route::get('/integrations/v1/catalog/work-types', \App\Http\Controllers\StoWorkCatalogController::class)
     ->middleware(['throttle:60,1', \App\Http\Middleware\AuthenticateStoIntegration::class]);
 
+Route::get('/integrations/v1/catalog/work-groups', \App\Http\Controllers\StoWorkGroupCatalogController::class)
+    ->middleware(['throttle:60,1', \App\Http\Middleware\AuthenticateStoIntegration::class]);
+
 Route::get('/integrations/v1/ping', [\App\Http\Controllers\StoIntegrationController::class, 'ping'])
     ->middleware(['throttle:60,1', \App\Http\Middleware\AuthenticateStoIntegration::class]);
 

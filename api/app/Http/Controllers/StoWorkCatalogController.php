@@ -15,13 +15,18 @@ final class StoWorkCatalogController
         abort_unless($connection !== null, 401);
         $input = $request->validate([
             'after' => ['nullable', 'integer', 'min:0'],
+            'groupCode' => ['required_with:groupName', 'string', 'regex:/^[A-Z]{2}$/'],
+            'groupName' => ['required_with:groupCode', 'string', 'max:255'],
         ]);
-        $rows = WorkType::query()
+        $query = WorkType::query()
             ->where('tenant_id', $connection->tenant_id)
             ->where('active', true)
             ->whereNull('archived_at')
-            ->where('id', '>', $input['after'] ?? 0)
-            ->orderBy('id')
+            ->where('id', '>', $input['after'] ?? 0);
+        if (isset($input['groupCode'], $input['groupName'])) {
+            $query->where('group_code', $input['groupCode'])->where('group_name', $input['groupName']);
+        }
+        $rows = $query->orderBy('id')
             ->limit(201)
             ->get(['id', 'name', 'code', 'group_code', 'group_name']);
         $items = $rows->take(200)->values();
