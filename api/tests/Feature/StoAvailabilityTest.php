@@ -53,7 +53,7 @@ final class StoAvailabilityTest extends TestCase
             $connection->forceFill([
                 'tenant_id' => $tenant->id, 'organization_id' => $stationOrg->id,
                 'connection_id' => (string) Str::uuid(), 'incoming_token_hash' => hash('sha256', Str::random(43)),
-                'outgoing_token' => str_repeat('z', 43), 'remote_company_id' => 'sto-company', 'active' => true,
+                'outgoing_token' => str_repeat('z', 43), 'remote_company_id' => 'sto-company-'.$tenant->id, 'active' => true,
             ])->save();
         }
         $from = now()->utc()->addDays(2)->startOfDay()->addHours(9);
