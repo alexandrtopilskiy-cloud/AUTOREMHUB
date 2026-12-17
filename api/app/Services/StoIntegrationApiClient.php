@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
 
@@ -78,6 +79,12 @@ final class StoIntegrationApiClient
         if (!$response->successful() || $response->json('active') !== true) {
             throw new RuntimeException('STO pairing confirmation failed.');
         }
+    }
+
+    /** Read-only advisory schedule query. The caller validates the peer contract. */
+    public function availability(string $token, array $payload): Response
+    {
+        return $this->client($token)->post('schedule/availability', $payload);
     }
 
     public function ping(string $connectionId, string $token): bool
