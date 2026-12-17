@@ -1,0 +1,306 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Feature\Services;
+
+use App\Exceptions\ApiException;
+use App\Models\Organization;
+use App\Models\RepairRequest;
+use App\Models\RequestWork;
+use App\Models\Station;
+use App\Models\StoIntegration;
+use App\Models\Tenant;
+use App\Models\User;
+use App\Models\WorkType;
+use App\Services\StoReservationOutbox;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Http\Client\Request as ClientRequest;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+final class StoReservationOutboxTest extends TestCase
+{
+    use DatabaseTransactions;
+
+    private const BASE = 'https://sto.test/api/integrations/v1/reservations';
+
+    private function fixture(): array
+    {
+        config(['sto_integration.base_url' => 'https://sto.test/api/integrations/v1']);
+        $tenant = Tenant::query()->create(['name' => 'Test STO outbox']);
+        $customerOrg = Organization::query()->create(['tenant_id' => $tenant->id, 'kind' => 'customer', 'name' => 'Customer']);
+        $stationOrg = Organization::query()->create(['tenant_id' => $tenant->id, 'kind' => 'station', 'name' => 'STO']);
+        $customer = User::factory()->customer()->create(['organization_id' => $customerOrg->id]);
+        $station = Station::factory()->create(['tenant_id' => $tenant->id, 'organization_id' => $stationOrg->id]);
+        $repair = RepairRequest::factory()->create([
+            'tenant_id' => $tenant->id, 'customer_organization_id' => $customerOrg->id,
+            'created_by' => $customer->id, 'stage' => 1, 'revision' => 3, 'assigned_station_id' => $station->id,
+        ]);
+        $type = WorkType::query()->create([
+            'tenant_id' => $tenant->id, 'name' => 'Catalog work', 'code' => 'LG-00001',
+            'active' => true, 'group_code' => 'LG', 'group_name' => 'Двигатель',
+        ]);
+        $line = RequestWork::query()->create([
+            'repair_request_id' => $repair->id, 'name' => 'Work name',
+            'work_type_id' => $type->id, 'quantity' => '1', 'norm_hours' => '1',
+        ]);
+        $connection = new StoIntegration();
+        $connection->forceFill([
+            'tenant_id' => $tenant->id, 'organization_id' => $stationOrg->id,
+            'connection_id' => (string) Str::uuid(), 'incoming_token_hash' => hash('sha256', Str::random(43)),
+            'outgoing_token' => str_repeat('z', 43), 'remote_company_id' => 'sto-company-'.$tenant->id, 'active' => true,
+        ])->save();
+        $from = now()->utc()->addDays(2)->startOfDay()->addHours(9);
+        $start = $from->format('Y-m-d\TH:i:s.v\Z');
+        $end = $from->copy()->addMinutes(45)->format('Y-m-d\TH:i:s.v\Z');
+        $availability = [
+            'connectionId' => $connection->connection_id, 'from' => $start,
+            'to' => $from->copy()->addHours(3)->format('Y-m-d\TH:i:s.v\Z'), 'limit' => 3,
+            'operations' => [['operationId' => $line->uuid, 'workTypeId' => (string) $type->id,
+                'groupCode' => 'LG', 'groupName' => 'Двигатель', 'durationMinutes' => 31, 'dependsOn' => []]],
+        ];
+        $route = ['start' => $start, 'end' => $end, 'segments' => [[
+            'operationId' => $line->uuid, 'workplaceId' => 'post-1', 'start' => $start,
+            'end' => $end, 'durationMinutes' => 31, 'reservedMinutes' => 45,
+        ]]];
+        $receipt = ['version' => 1, 'connectionId' => $connection->connection_id, 'requestId' => $repair->uuid,
+            'reservationId' => 'reservation-'.$tenant->id, 'revision' => 3, 'state' => 'HELD', 'route' => $route];
+        return compact('tenant', 'repair', 'type', 'connection', 'availability', 'route', 'receipt');
+    }
+
+    private function outbox(): StoReservationOutbox
+    {
+        return app(StoReservationOutbox::class);
+    }
+
+    private function enqueue(array $f): string
+    {
+        return $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 3, 'hold', $f['availability'], $f['route']);
+    }
+
+    private function row(string $id): object
+    {
+        return DB::table('sto_reservation_outbox')->where('command_id', $id)->first();
+    }
+
+    private function binding(array $f): object
+    {
+        return DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->first();
+    }
+
+    public function test_persists_one_exact_intent_without_http_and_rejects_changed_duplicate(): void
+    {
+        $f = $this->fixture();
+        Http::fake();
+        $id = $this->enqueue($f);
+        $this->assertSame($id, $this->enqueue($f));
+        $row = $this->row($id);
+        $this->assertSame('pending', $row->status);
+        $payload = json_decode($row->payload, true);
+        $this->assertSame($id, $payload['commandId']);
+        $this->assertSame($f['availability'], $payload['availability']);
+        $this->assertStringNotContainsString(str_repeat('z', 43), $row->payload);
+        $changed = $f;
+        $changed['route']['segments'][0]['workplaceId'] = 'post-2';
+        try {
+            $this->enqueue($changed);
+            $this->fail('Changed duplicate intent accepted');
+        } catch (ApiException $error) {
+            $this->assertSame('STO_COMMAND_CONFLICT', $error->errorCode);
+        }
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('binding_id', $row->binding_id)->count());
+        Http::assertNothingSent();
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+    }
+
+    public function test_prevents_forged_catalog_and_second_unresolved_command(): void
+    {
+        $f = $this->fixture();
+        Http::fake();
+        $changed = $f;
+        $changed['availability']['operations'][0]['workTypeId'] = '999999';
+        try {
+            $this->enqueue($changed);
+            $this->fail('Forged catalog accepted');
+        } catch (ApiException $error) {
+            $this->assertSame('STO_WORK_SET_CHANGED', $error->errorCode);
+        }
+        $id = $this->enqueue($f);
+        $f['repair']->forceFill(['revision' => 4])->save();
+        try {
+            $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'rebook', $f['availability'], $f['route']);
+            $this->fail('Unresolved command bypassed');
+        } catch (ApiException $error) {
+            $this->assertSame('STO_RESERVATION_RECONCILIATION_REQUIRED', $error->errorCode);
+        }
+        $this->assertSame('pending', $this->row($id)->status);
+        Http::assertNothingSent();
+    }
+
+    public function test_claim_delivers_once_and_persists_remote_reference_without_advancing_stage(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $nested = null;
+        Http::fake([self::BASE => function () use ($f, &$nested) {
+            $nested = $this->outbox()->deliverDue();
+            return Http::response($f['receipt']);
+        }]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame(0, $nested);
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        Http::assertSentCount(1);
+        Http::assertSent(fn (ClientRequest $request) => $request->data()['commandId'] === $id
+            && $request->hasHeader('Authorization', 'Bearer '.str_repeat('z', 43)));
+        $row = $this->row($id);
+        $this->assertSame('delivered', $row->status);
+        $this->assertSame('command', $row->resolution);
+        $this->assertNull($row->lease_token);
+        $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+        $this->assertSame(3, $f['repair']->revision);
+    }
+
+    public function test_ambiguous_transport_retries_same_command_when_status_not_found(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $posted = [];
+        Http::fake(function (ClientRequest $request) use ($f, &$posted) {
+            if ($request->method() === 'GET') {
+                return Http::response(['error' => 'reservation_not_found'], 404);
+            }
+            $posted[] = $request->data();
+            if (count($posted) === 1) {
+                throw new \RuntimeException('timeout after possible delivery');
+            }
+            return Http::response($f['receipt']);
+        });
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('pending', $this->row($id)->status);
+        $this->assertSame('transport_failure', $this->row($id)->last_error_code);
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        DB::table('sto_reservation_outbox')->where('command_id', $id)->update(['next_attempt_at' => now()->subSecond()]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertCount(2, $posted);
+        $this->assertSame($posted[0], $posted[1]);
+        $this->assertSame($id, $posted[0]['commandId']);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame(2, (int) $this->row($id)->attempts);
+    }
+
+    public function test_lost_receipt_can_be_reconciled_by_request_uuid_without_second_mutation(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $posts = 0;
+        Http::fake(function (ClientRequest $request) use ($f, &$posts) {
+            if ($request->method() === 'POST') {
+                $posts++;
+                throw new \RuntimeException('connection dropped');
+            }
+            return Http::response($f['receipt']);
+        });
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame(1, $posts);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame('status', $this->row($id)->resolution);
+        $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
+        Http::assertSent(fn (ClientRequest $request) => $request->url() === self::BASE.'?requestId='.$f['repair']->uuid);
+    }
+
+    public function test_divergent_remote_state_is_recorded_for_review_not_overwritten(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $other = array_replace($f['receipt'], ['revision' => 5]);
+        Http::fake([
+            self::BASE => Http::response(['error' => 'reservation_exists'], 409),
+            self::BASE.'?requestId='.$f['repair']->uuid => Http::response($other),
+        ]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $row = $this->row($id);
+        $this->assertSame('needs_review', $row->status);
+        $this->assertSame('remote_diverged', $row->last_error_code);
+        $this->assertSame(5, json_decode($row->receipt, true)['revision']);
+        $this->assertNull($this->binding($f)->remote_reservation_id);
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        Http::assertSentCount(2);
+    }
+
+    public function test_stale_local_request_is_not_sent(): void
+    {
+        $a = $this->fixture();
+        $firstId = $this->enqueue($a);
+        $a['repair']->forceFill(['revision' => 4])->save();
+        Http::fake();
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->row($firstId)->status);
+        $this->assertSame('stale_local_request', $this->row($firstId)->last_error_code);
+        Http::assertNothingSent();
+    }
+
+    public function test_inflight_change_retains_remote_effect_for_review(): void
+    {
+        $b = $this->fixture();
+        $secondId = $this->enqueue($b);
+        Http::fake([self::BASE => function () use ($b) {
+            $b['repair']->forceFill(['revision' => 4])->save();
+            return Http::response($b['receipt']);
+        }]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->row($secondId)->status);
+        $this->assertSame('stale_local_request', $this->row($secondId)->last_error_code);
+        $this->assertSame($b['receipt']['reservationId'], $this->binding($b)->remote_reservation_id);
+        $this->assertSame(4, $b['repair']->refresh()->revision);
+        $this->assertSame(1, $b['repair']->stage->value);
+    }
+
+    public function test_confirmation_uses_newer_saved_revision_and_remote_identity_never_changes_local_stage(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $confirmed = array_replace($f['receipt'], ['revision' => 4, 'state' => 'CONFIRMED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/confirm';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($confirmed)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['revision' => 4, 'stage' => 2])->save();
+        $id = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'confirm');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        Http::assertSent(fn (ClientRequest $request) => $request->url() === $path
+            && $request->data()['commandId'] === $id && $request->data()['revision'] === 4);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame('CONFIRMED', $this->binding($f)->remote_state);
+        $this->assertSame(2, $f['repair']->refresh()->stage->value);
+    }
+    public function test_expired_worker_lease_reclaims_same_durable_command(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        DB::table('sto_reservation_outbox')->where('command_id', $id)->update([
+            'attempts' => 1, 'lease_token' => (string) Str::uuid(), 'lease_until' => now()->subSecond(),
+        ]);
+        Http::fake([self::BASE => Http::response($f['receipt'])]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        Http::assertSent(fn (ClientRequest $request) => $request->data()['commandId'] === $id);
+        $this->assertSame(2, (int) $this->row($id)->attempts);
+        $this->assertSame('delivered', $this->row($id)->status);
+    }
+
+    public function test_revoked_connection_does_not_send_and_preserves_intent(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $f['connection']->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        Http::fake();
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->row($id)->status);
+        $this->assertSame('connection_unavailable', $this->row($id)->last_error_code);
+        Http::assertNothingSent();
+    }
+
+}
