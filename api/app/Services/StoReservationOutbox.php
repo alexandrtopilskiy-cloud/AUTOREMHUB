@@ -126,7 +126,7 @@ final class StoReservationOutbox
 
     /**
      * Do not change the ARH stage until its preceding reservation effect is
-     * verified. The hold survives stages 1–3, including estimate review.
+     * verified. The hold survives stages 1–3, including every return for correction.
      * Confirm only on 3 -> 4; release for 1 -> 0, or explicit reassignment.
      */
     public function assertTransitionReady(RepairRequest $request, RepairStage $to): void
@@ -155,10 +155,12 @@ final class StoReservationOutbox
             $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
         }
 
-        if ($from === RepairStage::StationApproval && $to === RepairStage::ManagerRouting) {
-            if ($binding->remote_state !== 'HELD') {
-                $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
-            }
+        // Returning for correction is not acceptance of a new time or work
+        // plan. Keep the last verified hold, even when the proposed time or
+        // work details have changed. The next forward transition must match
+        // the actual placement (or a successfully rebooked placement).
+        if ($to->value >= RepairStage::ManagerRouting->value && $to->value < $from->value) {
+            $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
             return;
         }
 
@@ -168,8 +170,8 @@ final class StoReservationOutbox
         }
 
         if (in_array($to, [RepairStage::ManagerRouting, RepairStage::StationApproval, RepairStage::CustomerApproval], true)) {
-            // A return to UK for estimate review does not itself invalidate a
-            // hold. Its saved work snapshot and time must still match.
+            // Forward acceptance requires the actual held time and work
+            // snapshot, not an unprocessed proposal from a return.
             $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
         } elseif ($from === RepairStage::CustomerApproval && $to === RepairStage::WaitingVehicle) {
             $this->assertDeliveredEffect($request, $binding, 'CONFIRMED', ['confirm'], true);

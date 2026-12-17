@@ -429,14 +429,66 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(1, $this->outbox()->deliverDue());
         $slot = $start->setTimezone(new \DateTimeZone((string) config('sto.service_timezone')))->format('Y-m-d\TH:i');
         $f['repair']->forceFill(['stage' => $stage, 'revision' => 4, 'data' => array_replace($f['repair']->data, ['slot' => $slot])])->save();
-        $this->expectConflict('STO_RESERVATION_SLOT_CHANGED',
-            fn () => $this->outbox()->assertTransitionReady($f['repair'], $target));
+        if ($target->value < $stage) {
+            // A return for correction may precede the actual new booking.
+            $this->outbox()->assertTransitionReady($f['repair'], $target);
+        } else {
+            $this->expectConflict('STO_RESERVATION_SLOT_CHANGED',
+                fn () => $this->outbox()->assertTransitionReady($f['repair'], $target));
+        }
         $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'rebook', $f['availability'], $moved);
         $this->assertSame(1, $this->outbox()->deliverDue());
         $this->outbox()->assertTransitionReady($f['repair'], $target);
         $this->assertSame('HELD', $this->binding($f)->remote_state);
         $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
         Http::assertSentCount(2);
+    }
+
+
+    public static function correctionReturns(): array
+    {
+        return [
+            'station to manager' => [2, RepairStage::ManagerRouting, RepairStage::StationApproval],
+            'customer to station' => [3, RepairStage::StationApproval, RepairStage::CustomerApproval],
+            'customer to manager' => [3, RepairStage::ManagerRouting, RepairStage::CustomerApproval],
+        ];
+    }
+
+    #[DataProvider('correctionReturns')]
+    public function test_returns_for_correction_keep_existing_hold_until_new_plan_is_accepted(int $stage, RepairStage $target, RepairStage $forward): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        Http::fake([self::BASE => Http::response($f['receipt'])]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+
+        $f['repair']->forceFill(['stage' => $stage, 'revision' => 4])->save();
+        // Merely requesting a correction never requires a new route.
+        $this->outbox()->assertTransitionReady($f['repair'], $target);
+
+        // A changed suggested time is not an authoritative new booking.
+        $original = $f['repair']->data;
+        $different = (new \DateTimeImmutable($f['route']['start']))->modify('+1 day')
+            ->setTimezone(new \DateTimeZone((string) config('sto.service_timezone')))->format('Y-m-d\TH:i');
+        $f['repair']->data = array_replace($original, ['slot' => $different, 'stationSlot' => '']);
+        $this->outbox()->assertTransitionReady($f['repair'], $target);
+
+        // Changes to the estimate may also be the reason for the return.
+        $f['line']->forceFill(['quantity' => '3'])->save();
+        $this->outbox()->assertTransitionReady($f['repair'], $target);
+        $f['repair']->forceFill(['stage' => $target->value, 'revision' => 5])->save();
+
+        // But an unchanged remote placement cannot approve the changed plan.
+        $this->expectConflict('STO_WORK_SET_CHANGED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], $forward));
+        $f['line']->forceFill(['quantity' => '1'])->save();
+        $this->expectConflict('STO_RESERVATION_SLOT_CHANGED',
+            fn () => $this->outbox()->assertTransitionReady($f['repair'], $forward));
+
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(3, (int) $this->binding($f)->remote_revision);
+        $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
+        Http::assertSentCount(1);
     }
 
     public function test_held_snapshot_cannot_approve_changed_time_quantity_or_station(): void
