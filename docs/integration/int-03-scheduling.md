@@ -29,3 +29,8 @@ Use durable ARH intent/outbox and reconciliation for ambiguous responses; no dis
 4. Atomic reservations, local writer guards, offline compatibility, concurrency tests.
 5. ARH stage integration, UI, reconciliation and rollout.
 No production feature activation before both sides and offline compatibility are verified.
+
+
+## Group-level configuration (INT-03.3a)
+
+Authenticated read-only `GET /api/integrations/v1/catalog/work-groups` lists distinct exact `(groupCode, groupName)` pairs of active, non-archived work types for the connection tenant, max 500, no silent truncation. Group code alone is not unique (e.g. legacy LG). Existing paginated `/catalog/work-types` accepts optional paired `groupCode`, `groupName` filters for individual exceptions, preserving its unfiltered contract. STO.ARH loads groups automatically, suggests exact unambiguous normalized-name matches with existing local groups, and persists selected mappings after explicit bulk save. Saved individual work-type mappings override group mappings. Deploy this catalog endpoint before the STO configuration UI; no booking or production activation from this increment.
