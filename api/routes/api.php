@@ -99,6 +99,8 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function (): void {
         Route::post('/', [RepairRequestController::class, 'store'])->name('store');
         Route::post('/drafts/delete', [RepairRequestController::class, 'destroyDrafts'])->name('drafts.destroy');
 
+        Route::post('/{id}/sto-availability', \App\Http\Controllers\StoAvailabilityController::class)
+            ->whereUuid('id')->middleware('throttle:20,1')->name('sto-availability');
         Route::get('/{id}', [RepairRequestController::class, 'show'])->name('show');
         Route::patch('/{id}', [RepairRequestController::class, 'update'])->name('update');
         Route::delete('/{id}', [RepairRequestController::class, 'destroy'])->name('destroy');
