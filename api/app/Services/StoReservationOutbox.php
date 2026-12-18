@@ -967,6 +967,143 @@ final class StoReservationOutbox
                 ->where('action', 'release')->where('status', 'delivered')->exists();
     }
 
+    /** Console-only review queue; no peer calls and no raw payload/receipt. */
+    private function reviewQuery(int $tenantId)
+    {
+        return DB::table(self::COMMANDS.' as c')->join(self::BINDINGS.' as b', 'b.id', '=', 'c.binding_id')
+            ->where('b.tenant_id', $tenantId)->where('c.status', 'needs_review');
+    }
+
+    private static function reviewCode(?string $code): ?string
+    {
+        return $code === null ? null : (in_array($code, [
+            'binding_missing', 'invalid_saved_command', 'connection_unavailable', 'stale_local_request',
+            'local_transition_failed', 'remote_diverged', 'transport_failure', 'reservation_not_found',
+            'rate_limited', 'unauthorized', 'reservations_disabled', 'station_unavailable', 'missing_mapping',
+            'no_capable_post', 'slot_conflict', 'idempotency_conflict', 'reservation_state_conflict',
+            'reservation_exists', 'stale_revision', 'operation_snapshot_unavailable', 'operation_set_changed',
+            'route_unchanged', 'invalid_request', 'payload_too_large', 'invalid_route',
+            'reservation_unavailable', 'invalid_response',
+        ], true) ? $code : 'unknown_error');
+    }
+
+    /** Tenant-scoped metadata only. Remote reads are explicitly per command. */
+    public function reviewQueue(int $tenantId, int $limit = 20): array
+    {
+        return $this->reviewQuery($tenantId)->orderBy('c.updated_at')->orderBy('c.command_id')
+            ->limit(max(1, min(100, $limit)))
+            ->get(['c.command_id', 'b.request_uuid', 'c.action', 'c.revision', 'c.source_stage', 'c.last_error_code', 'c.attempts'])
+            ->map(static fn ($row): array => [
+                'commandId' => $row->command_id, 'requestId' => $row->request_uuid,
+                'action' => $row->action, 'revision' => (int) $row->revision, 'sourceStage' => (int) $row->source_stage,
+                'error' => self::reviewCode($row->last_error_code), 'attempts' => (int) $row->attempts,
+            ])->all();
+    }
+
+    /** Validate the same immutable identities and intent hash for delivery and
+     * for read-only operator diagnosis. Never trust a saved/peer route alone. */
+    private function savedExpectation(object $command, object $binding): array
+    {
+        $payload = self::decode($command->payload);
+        $route = self::decode($command->current_route);
+        $intent = self::decode($command->transition_intent);
+        self::assertTerminalIntent($command->action, (int) $command->source_stage, $intent);
+        $expected = StoReservationContract::command($command->action, $payload, $command->reservation_id, $route);
+        if (!self::allowedStage($command->action, (int) $command->source_stage)
+            || (int) $command->repair_request_id !== (int) $binding->repair_request_id
+            || $expected['connectionId'] !== $binding->connection_id || $expected['requestId'] !== $binding->request_uuid
+            || $expected['revision'] !== (int) $command->revision || $payload['commandId'] !== $command->command_id
+            || !hash_equals($command->intent_hash, self::intentHash($command->action, $command->reservation_id, $payload, $route, $intent))) {
+            throw new InvalidArgumentException('Invalid saved STO reservation command.');
+        }
+        return [$payload, $route, $expected];
+    }
+
+    /**
+     * Read-only console diagnostic, not authorization to apply/retry. Compare
+     * the complete normalized remote effect to the exact saved command or
+     * the previously verified binding. No database lock spans the peer GET.
+     * Raw payloads, actor/comment, route, credentials and peer IDs are omitted.
+     */
+    public function inspectReview(int $tenantId, string $commandId): ?array
+    {
+        $command = $this->reviewQuery($tenantId)->where('c.command_id', $commandId)->first(['c.*']);
+        if (!$command) {
+            return null;
+        }
+        $binding = DB::table(self::BINDINGS)->where('id', $command->binding_id)->where('tenant_id', $tenantId)->first();
+        if (!$binding) {
+            return ['commandId' => $commandId, 'classification' => 'invalid_local'];
+        }
+        $result = [
+            'commandId' => $commandId, 'requestId' => $binding->request_uuid,
+            'action' => $command->action, 'error' => self::reviewCode($command->last_error_code),
+            'commandRevision' => (int) $command->revision, 'sourceStage' => (int) $command->source_stage,
+            'boundRevision' => $binding->remote_revision === null ? null : (int) $binding->remote_revision,
+            'boundState' => $binding->remote_state, 'classification' => 'invalid_local',
+        ];
+        try {
+            [$payload, , $expected] = $this->savedExpectation($command, $binding);
+            $result['expectedState'] = $expected['state'];
+            $connection = StoIntegration::query()->where('connection_id', $binding->connection_id)
+                ->where('tenant_id', $tenantId)->where('active', true)->whereNull('revoked_at')->whereNull('cancelling_at')->first();
+            // Derive the original station organization, not the current
+            // assignment; a reassignment may be the operation under review.
+            $station = Station::query()->where('tenant_id', $tenantId)->whereKey($binding->station_id)->first();
+            if (!$connection || !$station || (int) $connection->organization_id !== (int) $station->organization_id
+                || !is_string($connection->outgoing_token)) {
+                $result['classification'] = 'connection_unavailable';
+                return $result;
+            }
+            $token = $connection->outgoing_token;
+            StoReservationContract::assertToken($token);
+            $request = RepairRequest::query()->whereKey($binding->repair_request_id)->where('tenant_id', $tenantId)->first();
+            $result['localRevision'] = $request?->revision;
+            $result['localStage'] = $request?->stage->value;
+            $result['localSendPreconditions'] = $this->fresh($request, $binding, $command, $payload);
+        } catch (\Throwable) {
+            return $result;
+        }
+        try {
+            $observed = $this->client->reservationStatus($token, $binding->connection_id, $binding->request_uuid, $command->reservation_id);
+            $result['observedRevision'] = $observed['revision'];
+            $result['observedState'] = $observed['state'];
+            $matchesBinding = $binding->remote_reservation_id === $observed['reservationId']
+                && $binding->remote_revision !== null && (int) $binding->remote_revision === $observed['revision']
+                && $binding->remote_state === $observed['state'] && self::decode($binding->remote_route) === $observed['route'];
+            $result['bindingMatchesObserved'] = $matchesBinding;
+            $verifiedPrevious = $matchesBinding && $observed['revision'] < (int) $command->revision
+                && DB::table(self::COMMANDS)->where('binding_id', $binding->id)->where('revision', $observed['revision'])
+                    ->where('status', 'delivered')->exists();
+            $result['classification'] = self::matches($observed, $expected)
+                ? 'expected_effect'
+                : (($verifiedPrevious || $this->isPreviousReleasedEffect($binding, $command, $observed)) ? 'previous_effect' : 'diverged');
+        } catch (StoReservationException $error) {
+            $result['classification'] = $error->kind === 'not_found' ? 'not_found' : 'remote_unavailable';
+            $result['peerError'] = self::reviewCode($error->reason);
+        } catch (\Throwable) {
+            $result['classification'] = 'invalid_local';
+        }
+
+        // If a concurrent operator/worker changed the journal or local source
+        // during the GET, the diagnostic is not a coherent snapshot.
+        $afterCommand = $this->reviewQuery($tenantId)->where('c.command_id', $commandId)->first(['c.*']);
+        $afterBinding = DB::table(self::BINDINGS)->where('id', $binding->id)->where('tenant_id', $tenantId)->first();
+        $afterRequest = RepairRequest::query()->whereKey($binding->repair_request_id)->where('tenant_id', $tenantId)->first();
+        $afterConnection = StoIntegration::query()->where('connection_id', $binding->connection_id)
+            ->where('tenant_id', $tenantId)->where('active', true)->whereNull('revoked_at')->whereNull('cancelling_at')->first();
+        if ($afterCommand != $command || $afterBinding != $binding
+            || !$afterConnection || $afterConnection->getKey() !== $connection->getKey()
+            || $afterConnection->getRawOriginal('updated_at') !== $connection->getRawOriginal('updated_at')
+            || $afterConnection->outgoing_token !== $token
+            || $afterRequest?->revision !== $request?->revision || $afterRequest?->stage !== $request?->stage
+            || $afterRequest?->assigned_station_id !== $request?->assigned_station_id
+            || $this->fresh($afterRequest, $binding, $command, $payload) !== $result['localSendPreconditions']) {
+            $result['classification'] = 'changed_during_check';
+        }
+        return $result;
+    }
+
     /** No database transaction spanning HTTP. Ambiguity retains the same
      * command UUID; status may prove an identical remote effect, not UUID execution. */
     private function deliver(object $command): void
@@ -977,17 +1114,7 @@ final class StoReservationOutbox
             return;
         }
         try {
-            $payload = self::decode($command->payload);
-            $route = self::decode($command->current_route);
-            $intent = self::decode($command->transition_intent);
-            self::assertTerminalIntent($command->action, (int) $command->source_stage, $intent);
-            $expected = StoReservationContract::command($command->action, $payload, $command->reservation_id, $route);
-            if ($expected['connectionId'] !== $binding->connection_id || $expected['requestId'] !== $binding->request_uuid
-                || $expected['revision'] !== (int) $command->revision || $payload['commandId'] !== $command->command_id
-                || !hash_equals($command->intent_hash, self::intentHash($command->action, $command->reservation_id, $payload, $route, $intent))) {
-                $this->review($command, 'invalid_saved_command');
-                return;
-            }
+            [$payload, $route, $expected] = $this->savedExpectation($command, $binding);
             $connection = StoIntegration::query()->where('connection_id', $binding->connection_id)
                 ->where('tenant_id', $binding->tenant_id)->where('active', true)->whereNull('revoked_at')->whereNull('cancelling_at')->first();
             if (!$connection || !is_string($connection->outgoing_token)) {
@@ -1077,3 +1204,4 @@ final class StoReservationOutbox
         return $count;
     }
 }
+
