@@ -736,15 +736,20 @@ final class StoReservationOutboxTest extends TestCase
             'revision' => 4, 'state' => $action === 'release' ? 'RELEASED' : 'CONFIRMED',
         ]);
         $path = self::BASE.'/'.$f['receipt']['reservationId'].'/'.$action;
-        Http::fake(function (ClientRequest $request) use ($f, $source, $path, $receipt, $loseReceipt, $localFailure) {
+        // Laravel records completed HTTP exchanges, not attempts whose fake
+        // throws a transport exception. Record every attempt independently.
+        $f['attempts'] = (object) ['hold' => 0, 'terminal' => [], 'status' => 0];
+        Http::fake(function (ClientRequest $request) use ($f, $path, $receipt, $loseReceipt, $localFailure) {
             if ($request->method() === 'GET') {
+                $f['attempts']->status++;
                 return Http::response($receipt);
             }
             if ($request->url() === $path) {
-                $this->assertSame($source, $f['repair']->refresh()->stage->value);
-                $this->assertSame(4, $f['repair']->revision);
-                $this->assertArrayNotHasKey('comment', $request->data());
-                $this->assertArrayNotHasKey('actorId', $request->data());
+                $f['attempts']->terminal[] = [
+                    'stage' => $f['repair']->refresh()->stage->value,
+                    'revision' => $f['repair']->revision,
+                    'payload' => $request->data(),
+                ];
                 if ($localFailure) {
                     // Simulate corrupted local workflow after the remote mutation.
                     $f['repair']->periods()->delete();
@@ -754,6 +759,7 @@ final class StoReservationOutboxTest extends TestCase
                 }
                 return Http::response($receipt);
             }
+            $f['attempts']->hold++;
             return Http::response($f['receipt']);
         });
         $this->assertSame(1, $this->outbox()->deliverDue());
@@ -830,7 +836,18 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(json_decode($row->transition_intent, true)['comment'], $approval->comment);
         $this->assertSame(1, $saved->periods()->whereNull('exited_at')->where('stage', $target)->count());
         $this->assertSame(2, $saved->events()->count());
-        Http::assertSentCount($loseReceipt ? 3 : 2);
+        $this->assertSame(1, $f['attempts']->hold);
+        $this->assertCount(1, $f['attempts']->terminal);
+        $this->assertSame($loseReceipt ? 1 : 0, $f['attempts']->status);
+        $attempt = $f['attempts']->terminal[0];
+        $this->assertSame($source, $attempt['stage']);
+        $this->assertSame(4, $attempt['revision']);
+        $this->assertSame($row->command_id, $attempt['payload']['commandId']);
+        $this->assertSame(4, $attempt['payload']['revision']);
+        $this->assertArrayNotHasKey('comment', $attempt['payload']);
+        $this->assertArrayNotHasKey('actorId', $attempt['payload']);
+        // Hold + terminal response, or hold + reconciliation response.
+        Http::assertSentCount(2);
     }
 
     public function test_local_workflow_failure_preserves_verified_terminal_receipt_and_fences_request(): void
