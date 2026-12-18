@@ -6,7 +6,7 @@
  */
 
 import { requestFields } from "../data/permissions.js";
-import { stoTimeRebookMode } from "../api/stoScheduling.js";
+import { stoTimeRebookMode, stoReservationStatus } from "../api/stoScheduling.js";
 
 /* Фоновое обновление справочников и references (ЗЧ, поставщики…), мс. */
 const CATALOG_REFRESH_MS = 60_000;
@@ -267,10 +267,7 @@ export function createRequestStore(api) {
         },
 
         stoTimeFenced(id) {
-            return !!this.stoTimeSubmissions[id]
-                || this.get(id)?.stoReservationTransition?.kind === 'time_rebook'
-                || (this.get(id)?.stage === 1 && (['pending', 'needs_review', 'confirmed'].includes(this.get(id)?.stoStageOneTiming?.state)
-                    || this.get(id)?.stoReservationTransition != null));
+            return !!stoReservationStatus(this.get(id), this.stoTimeSubmissions[id]);
         },
 
         /**
@@ -649,7 +646,7 @@ export function createRequestStore(api) {
         /* ─── Сохранение ─── */
 
         async save(id) {
-            if (this.stoTimeFenced(id)) throw new Error('Ожидается сверка переноса времени СТО.');
+            if (this.stoTimeFenced(id)) throw new Error('Ожидается сверка операции с резервом СТО.');
             if (saves.has(id)) {
                 await saves.get(id);
 
@@ -676,6 +673,14 @@ export function createRequestStore(api) {
             }
 
             const before = clone(local);
+            const baseline = baselines.get(id);
+            const releasingStation = baseline?.stage === 1 && baseline.stoStageOneTiming?.state === 'held'
+                && Object.hasOwn(patch, 'stationId');
+            if (releasingStation && Object.keys(patch).length !== 1) {
+                throw new Error('Сначала сохраните смену СТО отдельно от остальных изменений заявки.');
+            }
+            if (releasingStation && this.busy) throw new Error("Дождитесь завершения текущей операции");
+            if (releasingStation) this.busy = true;
 
             const task = (async () => {
                 try {
@@ -696,6 +701,7 @@ export function createRequestStore(api) {
                     );
 
                     this.accept(saved, unsent);
+                    if (saved.stoReservationTransition != null) this.reloadRegistrySilently();
                     this.saveError = "";
                 } catch (e) {
                     this.saveError = e.message;
@@ -714,6 +720,7 @@ export function createRequestStore(api) {
                 await task;
             } finally {
                 saves.delete(id);
+                if (releasingStation && version === this.generation) this.busy = false;
             }
         },
 
@@ -825,8 +832,8 @@ export function createRequestStore(api) {
         /* ─── Действия ─── */
 
         async act(id, method, ...args) {
-            if (this.stoTimeFenced(id)) throw new Error('Ожидается сверка переноса времени СТО.');
-            if (this.busy) {
+            if (this.stoTimeFenced(id)) throw new Error('Ожидается сверка операции с резервом СТО.');
+            if (this.busy || saves.has(id)) {
                 throw new Error("Дождитесь завершения текущей операции");
             }
 
@@ -1011,3 +1018,4 @@ export function createRequestStore(api) {
         },
     };
 }
+

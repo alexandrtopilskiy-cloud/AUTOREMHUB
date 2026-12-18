@@ -14,7 +14,7 @@ import TransitionDialog from './TransitionDialog.vue';
 import StationDecisionDialog from './StationDecisionDialog.vue';
 import CustomerSlotDecisionDialog from './CustomerSlotDecisionDialog.vue';
 import StoTimeRoutePicker from './StoTimeRoutePicker.vue';
-import { stoTimeRebookMode } from '../../api/stoScheduling.js';
+import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage } from '../../api/stoScheduling.js';
 import AcceptanceActPanel from './AcceptanceActPanel.vue';
 import WorkChangePanel from './WorkChangePanel.vue';
 import WorkLineDialog from './WorkLineDialog.vue';
@@ -131,13 +131,7 @@ watch(() => props.request.revision, () => { selectedWorkKeys.value = []; selecte
 );
 
 const transitionAction = ref('');
-const stoTimeStatus = computed(() => {
-  const transition = props.request.stoReservationTransition;
-  if (transition?.kind === 'time_rebook' || (props.request.stage === 1 && transition)) return transition.status;
-  const state = props.request.stage === 1 ? props.request.stoStageOneTiming?.state : null;
-  if (['pending', 'needs_review', 'confirmed'].includes(state)) return state === 'confirmed' ? 'needs_review' : state;
-  return props.stoTimeSubmission?.status || '';
-});
+const stoTimeStatus = computed(() => stoReservationStatus(props.request, props.stoTimeSubmission));
 const stageOneManager = computed(() => props.user.role === 'manager' && props.request.stage === 1
   && (props.request.stoStageOneTiming != null || props.request.permissions?.editableFields?.includes('slot')));
 const stageOneMode = computed(() => stageOneManager.value ? stoTimeRebookMode(props.request) : 'legacy');
@@ -540,7 +534,7 @@ const managerRoutesToStation = computed(
 /* ─── Права на редактирование ─── */
 
 function isAllowed(key) {
-  if (props.busy) {
+  if (props.busy || stoTimeFenced.value) {
     return false;
   }
 
@@ -1103,8 +1097,17 @@ async function saveDiagnosis() {
 
 /* ─── Переходы ─── */
 
+watch(stoTimeFenced, (fenced) => {
+  if (fenced) {
+    transitionAction.value = '';
+    stationDecision.value = '';
+    customerSlotDialog.value = false;
+    declinedStationDialog.value = false;
+  }
+});
+
 async function openNext(confirmDeclinedStation = false) {
-  if (props.dirty) {
+  if (props.dirty || props.busy || stoTimeFenced.value || stageOneNeedsHold.value) {
     return;
   }
 
@@ -1153,7 +1156,7 @@ async function openNext(confirmDeclinedStation = false) {
 }
 
 function openReturn() {
-  if (props.dirty) {
+  if (props.dirty || props.busy || stoTimeFenced.value) {
     return;
   }
 
@@ -1228,13 +1231,13 @@ onMounted(() => {
 
     <div v-if="stoTimeFenced" class="manager-parts-banner" role="status">
       <span v-if="stoTimeStatus === 'needs_review'">
-        <strong>Требуется сверка переноса времени СТО.</strong> Заявка заблокирована до устранения расхождения.
+        <strong>Требуется сверка операции с резервом СТО.</strong> Заявка заблокирована до устранения расхождения.
       </span>
       <span v-else-if="stoTimeStatus === 'unknown'">
         <strong>Результат переноса неизвестен.</strong> Обновите заявку перед повторным выбором времени.
       </span>
       <span v-else>
-        <strong>Перенос времени СТО обрабатывается.</strong> Этап заявки не меняется до подтверждения. Не отправляйте повторный запрос.
+        <strong>{{ stoReservationPendingMessage(request) }}</strong> Этап и назначенная СТО не меняются до подтверждения. Не отправляйте повторный запрос.
       </span>
       <button type="button" class="ghost-btn" :disabled="busy" @click="refreshStoTime">Обновить состояние</button>
     </div>
@@ -1533,6 +1536,7 @@ onMounted(() => {
       <div class="form-grid station-row">
         <label v-if="!isCustomer && isAllowed('stationId')">
           СТО-партнёр
+          <small v-if="request.stoStageOneTiming?.state === 'held'">Смену СТО сохраните отдельно: старый резерв сначала будет освобождён.</small>
           <select
             v-model="request.stationId"
             :disabled="!isAllowed('stationId')"
@@ -2041,7 +2045,8 @@ onMounted(() => {
     >
       <div class="route-save-state">
         <div class="route-save-message">
-          <strong v-if="dirty" class="unsaved-label">
+          <strong v-if="stoTimeFenced" class="unsaved-label">Ожидается сверка с СТО</strong>
+          <strong v-else-if="dirty" class="unsaved-label">
             Изменения не сохранены
           </strong>
           <span v-else class="saved-label">Изменения сохранены</span>
@@ -2068,13 +2073,13 @@ onMounted(() => {
 <button
             v-if="isStation"
             class="office-action ghost-btn danger-btn"
-            :disabled="busy || dirty || !canStationDecide"
+            :disabled="busy || stoTimeFenced || dirty || !canStationDecide"
             @click="openStationDecision(STATION_DECLINE)"
            title="Отказаться от выполнения" aria-label="Отказаться от выполнения"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18 M6 6l12 12" /></svg></button>
 <button
             v-if="isStation"
             class="office-action ghost-btn"
-            :disabled="busy || dirty || !canStationDecide"
+            :disabled="busy || stoTimeFenced || dirty || !canStationDecide"
             @click="openStationDecision(STATION_RESCHEDULE)"
            title="Предложить другое время" aria-label="Предложить другое время"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18 M12 7v5l4 2" /></svg></button>
         </div>
@@ -2129,7 +2134,7 @@ onMounted(() => {
           <button
             class="office-action primary-btn"
             :title="stationConfirmLabel" :aria-label="stationConfirmLabel"
-            :disabled="busy || dirty"
+            :disabled="busy || stoTimeFenced || dirty"
             @click="openStationDecision(STATION_CONFIRM)"
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>
@@ -2140,7 +2145,7 @@ onMounted(() => {
           <button
             class="office-action ghost-btn"
             title="Выбрать иную дату и время" aria-label="Выбрать иную дату и время"
-            :disabled="busy || dirty"
+            :disabled="busy || stoTimeFenced || dirty"
             @click="customerSlotDialog = true"
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v16H4V5 M8 3v4 M16 3v4 M4 10h16 M8 14h3 M14 14h2 M8 18h3" /></svg>
@@ -2150,7 +2155,7 @@ onMounted(() => {
             class="office-action primary-btn"
             :title="advanceBlockedByNoWorks ? NO_WORKS_HINT : 'Подтвердить финальную заявку'"
             aria-label="Подтвердить финальную заявку"
-            :disabled="busy || dirty || advanceBlockedByNoWorks"
+            :disabled="busy || stoTimeFenced || dirty || advanceBlockedByNoWorks"
             @click="acceptStationSlot"
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>
@@ -2166,7 +2171,7 @@ onMounted(() => {
           class="office-action ghost-btn"
           :title="returnActionTitle"
           :aria-label="returnActionTitle"
-          :disabled="busy || dirty"
+          :disabled="busy || stoTimeFenced || dirty"
           @click="openReturn"
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m6-6-6 6 6 6" /></svg>
@@ -2193,7 +2198,7 @@ onMounted(() => {
               ? routeActionTitle
               : 'Далее по маршруту'
           "
-          :disabled="busy || dirty || stageOneNeedsHold || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
+          :disabled="busy || stoTimeFenced || dirty || stageOneNeedsHold || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
           @click="openNext"
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>
@@ -2227,7 +2232,7 @@ onMounted(() => {
       @close="dialogWork = null"
     />
 
-    <dialog v-if="declinedStationDialog" open class="action-dialog repeat-station-dialog">
+    <dialog v-if="declinedStationDialog && !stoTimeFenced" open class="action-dialog repeat-station-dialog">
       <p>Выбранное СТО ранее отказалось от выполнения этой заявки. Направить заявку повторно?</p>
       <div class="action-buttons">
         <button type="button" class="primary-btn" :disabled="busy" @click="
@@ -2240,7 +2245,7 @@ onMounted(() => {
     </dialog>
     <!-- Диалог перехода -->
     <TransitionDialog
-      v-if="transitionAction"
+      v-if="transitionAction && !stoTimeFenced"
       :request="request"
       :action="transitionAction"
       :busy="busy"
@@ -2260,7 +2265,7 @@ onMounted(() => {
     />
 
     <StationDecisionDialog
-      v-if="stationDecision"
+      v-if="stationDecision && !stoTimeFenced"
       :request="request"
       :decision="stationDecision"
       :busy="busy"
@@ -2269,7 +2274,7 @@ onMounted(() => {
     />
 
     <CustomerSlotDecisionDialog
-      v-if="customerSlotDialog"
+      v-if="customerSlotDialog && !stoTimeFenced"
       :request="request"
       :busy="busy"
       :perform="perform"
@@ -2277,3 +2282,4 @@ onMounted(() => {
     />
   </section>
 </template>
+
