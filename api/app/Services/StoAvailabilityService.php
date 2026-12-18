@@ -17,9 +17,12 @@ use App\Models\WorkType;
 
 final class StoAvailabilityService
 {
-    public function __construct(private readonly StoIntegrationApiClient $client) {}
+    public function __construct(
+        private readonly StoIntegrationApiClient $client,
+        private readonly StoReservationOutbox $outbox,
+    ) {}
 
-    /** Read-only preview for the persisted stage-1 request. No booking or lifecycle changes. */
+    /** Read-only preview for the authorized owner of stages 1–3. No lifecycle changes. */
     public function preview(User $user, string $uuid, int $revision, array $input): array
     {
         [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input);
@@ -38,7 +41,7 @@ final class StoAvailabilityService
      * Return only server-derived placement, never credentials to the caller. */
     public function prepareSelection(User $user, string $uuid, int $revision, array $input): array
     {
-        [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input);
+        [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input, true);
         if ($result === null) {
             throw new ApiException(409, 'STO_STATION_UNCONNECTED', 'Для неподключённой СТО используется обычный выбор времени.');
         }
@@ -55,7 +58,7 @@ final class StoAvailabilityService
      * catalog, station and work snapshot without any peer HTTP. */
     public function assertSelectionCurrent(User $user, string $uuid, int $revision, array $input, array $selection): void
     {
-        $current = $this->snapshot($user, $uuid, $revision, $input);
+        $current = $this->snapshot($user, $uuid, $revision, $input, true);
         if (!hash_equals($selection['fingerprint'], self::fingerprint($current))) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
@@ -79,26 +82,41 @@ final class StoAvailabilityService
         return hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR));
     }
 
-    private function queryPreview(User $user, string $uuid, int $revision, array $input): array
+    private function queryPreview(User $user, string $uuid, int $revision, array $input, bool $forSelection = false): array
     {
         StoAvailabilityContract::validateHorizon($input['from'], $input['to']);
-        $before = $this->snapshot($user, $uuid, $revision, $input);
+        $before = $this->snapshot($user, $uuid, $revision, $input, $forSelection);
         if ($before['payload'] === null) {
             return [$before, null];
         }
 
-        StoAvailabilityContract::assertPayloadSize($before['payload']);
+        // The extra identity is preview-only. prepareSelection returns the
+        // base availability, never the exclusion metadata for mutation.
+        $peerPayload = $before['payload'];
+        if ($before['replacement'] !== null) {
+            $peerPayload['replacement'] = $before['replacement']['reference'];
+        }
+        StoAvailabilityContract::assertPayloadSize($peerPayload);
         try {
-            $response = $this->client->availability($before['token'], $before['payload']);
+            $response = $this->client->availability($before['token'], $peerPayload);
         } catch (\Throwable) {
             throw new ApiException(503, 'STO_AVAILABILITY_UNAVAILABLE', 'Не удалось получить доступность подключённой СТО.');
         }
         $result = StoAvailabilityContract::decode($response, $before['payload']);
+        if ($before['replacement'] !== null) {
+            $prior = $before['replacement']['route'];
+            $order = array_column($prior['segments'], 'operationId');
+            foreach ($result['routes'] as $candidate) {
+                if (array_column($candidate['segments'], 'operationId') !== $order || $candidate == $prior) {
+                    throw new ApiException(502, 'STO_INVALID_RESPONSE', 'Некорректный вариант переноса резерва СТО.');
+                }
+            }
+        }
 
         // No DB locks are held during remote HTTP. Rebuild the entire
         // authorization/catalog snapshot, not only the connection flag.
         $freshUser = User::query()->findOrFail($user->id);
-        $after = $this->snapshot($freshUser, $uuid, $revision, $input);
+        $after = $this->snapshot($freshUser, $uuid, $revision, $input, $forSelection);
         if ($before !== $after) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
@@ -106,13 +124,33 @@ final class StoAvailabilityService
         return [$before, $result];
     }
 
-    private function snapshot(User $user, string $uuid, int $revision, array $input): array
+    private function snapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection): array
     {
-        abort_unless($user->hasPlatformAccess() && $user->role === UserRole::Manager
-            && in_array('requests.manage', $user->access_rights ?? [], true), 403);
+        $requiredRight = match ($user->role) {
+            UserRole::Manager => 'requests.manage',
+            UserRole::Station => 'requests.station',
+            UserRole::Customer => 'requests.view',
+        };
+        abort_unless($user->hasPlatformAccess() && in_array($requiredRight, $user->access_rights ?? [], true), 403);
+        // Until decision-driven rebooking is wired, only the manager may
+        // write via the stage-1 selection endpoint. Stage 2/3 is preview-only.
+        abort_if($forSelection && $user->role !== UserRole::Manager, 403);
         $tenantId = $user->tenantId();
-        $request = RepairRequest::resolveFor(UserDto::fromUserModel($user), $uuid);
-        abort_unless($request->stage === RepairStage::ManagerRouting, 409, 'Заявка не на этапе маршрутизации УК.');
+        $actor = UserDto::fromUserModel($user);
+        $request = RepairRequest::resolveFor($actor, $uuid);
+        $expectedStage = match ($user->role) {
+            UserRole::Manager => RepairStage::ManagerRouting,
+            UserRole::Station => RepairStage::StationApproval,
+            UserRole::Customer => RepairStage::CustomerApproval,
+        };
+        abort_unless($request->stage === $expectedStage, $user->role === UserRole::Manager ? 409 : 403,
+            'Выбор времени недоступен на текущем этапе заявки.');
+        $permissions = Workflow::permissions($request, $actor);
+        abort_unless(match ($user->role) {
+            UserRole::Manager => in_array('slot', $permissions['editableFields'], true),
+            UserRole::Station => $permissions['canStationDecide'],
+            UserRole::Customer => $permissions['canCustomerSlotDecide'],
+        }, 403);
         if ($request->revision !== $revision) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка изменилась. Обновите заявку.');
         }
@@ -126,11 +164,16 @@ final class StoAvailabilityService
             throw new ApiException(422, 'STO_STATION_REQUIRED', 'Сохраните назначение доступной СТО в заявке.');
         }
 
+        // A station-created request can remain visible after reassignment,
+        // but only the currently assigned organization may preview its slots.
+        abort_if($user->role === UserRole::Station && (int) $station->organization_id !== (int) $user->organization_id, 403);
+        $this->outbox->assertRequestMutable($request);
         $connection = StoIntegration::query()->where('tenant_id', $tenantId)
             ->where('organization_id', $station->organization_id)->first();
         if (!$connection) {
             // Only a genuinely unconnected station may use the legacy flow.
-            return ['stationId' => $station->uuid, 'token' => null, 'payload' => null];
+            $this->outbox->replacementContext($request, null);
+            return ['stationId' => $station->uuid, 'token' => null, 'payload' => null, 'replacement' => null];
         }
         if (!$connection->active || $connection->revoked_at !== null || $connection->cancelling_at !== null) {
             throw new ApiException(409, 'STO_CONNECTION_UNAVAILABLE', 'Подключение СТО недоступно.');
@@ -140,11 +183,20 @@ final class StoAvailabilityService
             throw new ApiException(409, 'STO_CONNECTION_UNAVAILABLE', 'Подключение СТО недоступно.');
         }
 
+        $replacement = $this->outbox->replacementContext($request, $connection->connection_id);
+        if ($request->stage !== RepairStage::ManagerRouting && $replacement === null) {
+            throw new ApiException(409, 'STO_RESERVATION_REQUIRED', 'Для переноса времени требуется действующий резерв СТО.');
+        }
         $lines = $request->workLines()->orderBy('id')->limit(51)->get(['uuid', 'work_type_id', 'quantity', 'norm_hours']);
         if ($lines->isEmpty() || $lines->count() > 50) {
             throw new ApiException(422, 'STO_PLANNING_LIMIT', 'Для планирования сохраните от 1 до 50 работ.');
         }
-        $submitted = $input['operations'] ?? [];
+        // An existing hold has an authoritative elapsed-time plan. The
+        // station/customer need not resubmit it just to change the time.
+        $submitted = $input['operations'] ?? ($replacement === null ? [] : array_map(
+            static fn (array $op): array => array_intersect_key($op, array_flip(['operationId', 'durationMinutes', 'dependsOn'])),
+            $replacement['operations'],
+        ));
         if (!array_is_list($submitted) || count($submitted) !== $lines->count()
             || count(array_unique(array_column($submitted, 'operationId'))) !== count($submitted)) {
             throw new ApiException(422, 'STO_WORK_LINES_REQUIRED', 'Укажите длительность каждой сохранённой работы.');
@@ -193,8 +245,12 @@ final class StoAvailabilityService
             }
         }
 
+        if ($replacement !== null && $operations !== $replacement['operations']) {
+            throw new ApiException(409, 'STO_RESERVATION_OPERATION_SET_CHANGED', 'Состав работ резерва изменился. Перенос времени невозможен.');
+        }
         return [
             'stationId' => $station->uuid, 'token' => $token,
+            'sourceStage' => $request->stage->value, 'replacement' => $replacement,
             'workSnapshot' => $lines->map(static fn ($line): array => [
                 $line->uuid, (string) $line->work_type_id, (string) $line->quantity,
                 $line->norm_hours === null ? null : (string) $line->norm_hours,

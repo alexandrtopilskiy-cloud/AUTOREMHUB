@@ -179,28 +179,58 @@ final class StoReservationOutbox
         }
     }
 
-    /** Internal selection policy, called under the locked stage-1 mutation. */
-    public function selectionAction(RepairRequest $request, array $availability, array $route): string
+    /**
+     * Server-derived preview identity for the exact current reservation.
+     * Authorize the request before calling; never use a browser-supplied
+     * reservation ID, remote revision, or arbitrary exclusion.
+     */
+    public function replacementContext(RepairRequest $request, ?string $connectionId): ?array
     {
         $this->assertRequestMutable($request);
         $binding = $this->binding($request);
-        if (!$binding || $binding->remote_state === 'RELEASED') {
-            return 'hold';
+        if (!$binding) {
+            return null;
+        }
+        if ($binding->remote_state === 'RELEASED') {
+            $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], false);
+            return null;
         }
         $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
         if ((int) $request->assigned_station_id !== (int) $binding->station_id
-            || $availability['connectionId'] !== $binding->connection_id) {
+            || $connectionId !== $binding->connection_id) {
             $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
         }
         $previous = DB::table(self::COMMANDS)->where('binding_id', $binding->id)
-            ->whereIn('action', ['hold', 'rebook'])->where('status', 'delivered')->orderByDesc('revision')->first();
-        // STO rebook currently preserves operation identity, order and elapsed
-        // durations. Reject a changed operation plan before any local mutation;
-        // a future replacement flow will handle that case without orphaning it.
-        if (!$previous || self::decode($previous->payload)['availability']['operations'] !== $availability['operations']) {
+            ->where('revision', $binding->remote_revision)->whereIn('action', ['hold', 'rebook'])
+            ->where('status', 'delivered')->first();
+        if (!$previous) {
+            $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
+        }
+        $payload = self::decode($previous->payload);
+        return [
+            'reference' => [
+                'requestId' => $request->uuid, 'reservationId' => $binding->remote_reservation_id,
+                'revision' => (int) $binding->remote_revision,
+            ],
+            'operations' => $payload['availability']['operations'],
+            'route' => self::decode($binding->remote_route),
+        ];
+    }
+
+    /** Internal selection policy, called under the locked stage-1 mutation. */
+    public function selectionAction(RepairRequest $request, array $availability, array $route): string
+    {
+        $replacement = $this->replacementContext($request, $availability['connectionId']);
+        if (!$replacement) {
+            return 'hold';
+        }
+        // STO rebook preserves operation identity, order and elapsed
+        // durations. A change to the work plan needs a different flow.
+        if ($replacement['operations'] !== $availability['operations']
+            || array_column($replacement['route']['segments'], 'operationId') !== array_column($route['segments'], 'operationId')) {
             $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
         }
-        if (self::decode($binding->remote_route) == $route) {
+        if ($replacement['route'] == $route) {
             $this->conflict('STO_RESERVATION_ROUTE_UNCHANGED');
         }
         return 'rebook';

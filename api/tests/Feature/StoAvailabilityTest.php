@@ -40,6 +40,7 @@ final class StoAvailabilityTest extends TestCase
         $stationOrg = Organization::query()->create(['tenant_id' => $tenant->id, 'kind' => 'station', 'name' => 'STO']);
         $manager = User::factory()->manager()->create(['organization_id' => $managerOrg->id, 'access_rights' => ['requests.view', 'requests.manage']]);
         $customer = User::factory()->customer()->create(['organization_id' => $customerOrg->id]);
+        $stationUser = User::factory()->station()->create(['organization_id' => $stationOrg->id]);
         $station = Station::factory()->create(['tenant_id' => $tenant->id, 'organization_id' => $stationOrg->id]);
         $repair = RepairRequest::factory()->create([
             'tenant_id' => $tenant->id, 'customer_organization_id' => $customerOrg->id,
@@ -70,7 +71,7 @@ final class StoAvailabilityTest extends TestCase
             'limit' => 2,
             'operations' => [['operationId' => $line->uuid, 'durationMinutes' => 31, 'dependsOn' => []]],
         ];
-        return compact('tenant', 'manager', 'customer', 'station', 'repair', 'type', 'line', 'connection', 'payload');
+        return compact('tenant', 'manager', 'customer', 'stationUser', 'station', 'repair', 'type', 'line', 'connection', 'payload');
     }
 
     private function path(array $f): string
@@ -416,9 +417,19 @@ final class StoAvailabilityTest extends TestCase
         $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'pending')
             ->assertJsonPath('remoteState', 'HELD')->assertJsonPath('route.start', $first['routes'][0]['start']);
         $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->count());
+        $previewCount = count(Http::recorded());
+        $this->postJson($this->path($f), array_replace($f['payload'], ['revision' => 5]))
+            ->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_PENDING_OR_REVIEW');
+        Http::assertSentCount($previewCount); // never exclude a reservation while it is being moved
         $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
         $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')->assertJsonPath('route.start', $newStart);
-        Http::assertSent(fn (ClientRequest $r) => $r->url() === self::RESERVATIONS.'/hold-1/rebook');
+        Http::assertSent(fn (ClientRequest $r) => $r->url() === self::PEER
+            && ($r->data()['replacement'] ?? null) === [
+                'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1', 'revision' => 4,
+            ]);
+        Http::assertSent(fn (ClientRequest $r) => $r->url() === self::RESERVATIONS.'/hold-1/rebook'
+            && !array_key_exists('replacement', $r->data()['availability']));
+        $this->assertArrayNotHasKey('replacement', json_decode($row->payload, true)['availability']);
         $this->assertSame(1, $f['repair']->refresh()->stage->value);
     }
 
@@ -451,13 +462,141 @@ final class StoAvailabilityTest extends TestCase
         $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
         $f['payload']['revision'] = 4;
         $f['payload']['operations'][0]['durationMinutes'] = 46;
-        $key = $this->option($f);
+        $this->postJson($this->path($f), $f['payload'])
+            ->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_OPERATION_SET_CHANGED');
         $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])
             ->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_OPERATION_SET_CHANGED');
         $this->assertSame(4, $f['repair']->refresh()->revision);
         $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')
             ->assertJsonPath('remoteRevision', 4)->assertJsonPath('route.end', $first['routes'][0]['end']);
         $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
-        Http::assertSentCount(5);
+        Http::assertSentCount(3); // rejected before either replacement preview or selection HTTP
+    }
+
+    /** Start with a real verified hold and provide a different, overlapping
+     * advisory route only when ARH derives its replacement reference. */
+    private function heldFixture(?string $replacementError = null): array
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $first = $this->response($f);
+        $changed = $first;
+        $newStart = CarbonImmutable::parse($first['routes'][0]['start'])->addMinutes(15)->format('Y-m-d\TH:i:s.v\Z');
+        $newEnd = CarbonImmutable::parse($newStart)->addMinutes(45)->format('Y-m-d\TH:i:s.v\Z');
+        $changed['routes'][0]['start'] = $changed['routes'][0]['segments'][0]['start'] = $newStart;
+        $changed['routes'][0]['end'] = $changed['routes'][0]['segments'][0]['end'] = $newEnd;
+        Http::fake([
+            self::PEER => function (ClientRequest $r) use ($first, $changed, $replacementError) {
+                if (isset($r->data()['replacement'])) {
+                    return $replacementError === null ? Http::response($changed)
+                        : Http::response(['error' => $replacementError, 'secret' => 'never-expose'], 409);
+                }
+                return Http::response($first);
+            },
+            self::RESERVATIONS => function (ClientRequest $r) use ($f) {
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1',
+                    'revision' => $r->data()['revision'], 'state' => 'HELD', 'route' => $r->data()['route'],
+                ]);
+            },
+        ]);
+        Sanctum::actingAs($f['manager']);
+        $key = $this->option($f);
+        $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])->assertStatus(202);
+        $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        $f['repair']->refresh();
+        return $f;
+    }
+
+    public function test_stage_owner_can_preview_own_held_route_using_saved_operations_and_remote_revision(): void
+    {
+        $f = $this->heldFixture();
+        $oldSlot = $f['repair']->data['slot'];
+        $input = $f['payload'];
+        unset($input['operations']);
+        // Normal ARH approvals advance local revisions but need not issue
+        // new peer commands. All three owners must use remote revision 4.
+        foreach ([[1, 'manager'], [2, 'stationUser'], [3, 'customer']] as [$stage, $owner]) {
+            $input['revision'] = 6 + $stage;
+            $f['repair']->forceFill([
+                'stage' => $stage, 'revision' => $input['revision'],
+                'data' => array_replace($f['repair']->data, ['stationSlot' => $oldSlot]),
+            ])->save();
+            Sanctum::actingAs($f[$owner]);
+            $result = $this->postJson($this->path($f), $input)->assertOk()
+                ->assertJsonPath('state', 'connected')->assertJsonPath('revision', $input['revision']);
+            $this->assertSame(CarbonImmutable::parse($input['from'])->addMinutes(15)->format('Y-m-d\TH:i:s.v\Z'),
+                $result->json('routes.0.start'));
+            $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/D', $result->json('routes.0.selectionKey'));
+            $this->assertStringNotContainsString('hold-1', $result->getContent());
+            $this->assertStringNotContainsString(str_repeat('z', 43), $result->getContent());
+            if ($stage !== 1) {
+                // A preview alone cannot bypass the actual decision flow.
+                $this->postJson($this->reservationPath($f), $input + ['selectionKey' => $result->json('routes.0.selectionKey')])
+                    ->assertForbidden();
+            }
+        }
+        $this->assertSame(9, $f['repair']->refresh()->revision);
+        $this->assertSame(3, $f['repair']->stage->value);
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
+        $this->assertSame(4, (int) DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->value('remote_revision'));
+        Http::assertSentCount(6);
+        $calls = Http::recorded(fn (ClientRequest $r) => $r->url() === self::PEER && isset($r->data()['replacement']));
+        $this->assertCount(3, $calls);
+        foreach ($calls as [$request]) {
+            $this->assertSame([
+                'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1', 'revision' => 4,
+            ], $request->data()['replacement']);
+            $this->assertSame($f['line']->uuid, $request->data()['operations'][0]['operationId']);
+            $this->assertSame(31, $request->data()['operations'][0]['durationMinutes']);
+        }
+    }
+
+    public function test_replacement_is_never_browser_controlled_and_only_current_assigned_station_may_preview(): void
+    {
+        $f = $this->heldFixture();
+        $f['repair']->forceFill(['stage' => 2, 'revision' => 6])->save();
+        $input = array_replace($f['payload'], ['revision' => 6]);
+        $otherOrg = Organization::query()->create(['tenant_id' => $f['tenant']->id, 'kind' => 'station', 'name' => 'Other STO']);
+        $other = User::factory()->station()->create(['organization_id' => $otherOrg->id]);
+        // Former station's author can still resolve the request but cannot
+        // ask the currently assigned station to exclude its reservation.
+        $f['repair']->forceFill(['created_by' => $other->id])->save();
+        Sanctum::actingAs($other);
+        $this->postJson($this->path($f), $input)->assertForbidden();
+        Sanctum::actingAs($f['customer']);
+        $this->postJson($this->path($f), $input)->assertForbidden();
+        Sanctum::actingAs($f['manager']);
+        $this->postJson($this->path($f), $input)->assertStatus(409);
+        Sanctum::actingAs($f['stationUser']);
+        $this->postJson($this->path($f), $input + [
+            'replacement' => ['requestId' => $f['repair']->uuid, 'reservationId' => 'hold-1', 'revision' => 4],
+        ])->assertUnprocessable();
+        $this->postJson($this->path($f), $input)->assertOk();
+        Http::assertSentCount(4); // original hold and one authorized replacement preview
+    }
+
+    public function test_stage_two_cannot_preview_replacement_without_verified_hold(): void
+    {
+        $f = $this->fixture();
+        $f['repair']->forceFill(['stage' => 2])->save();
+        Sanctum::actingAs($f['stationUser']);
+        Http::fake();
+        $this->postJson($this->path($f), $f['payload'])->assertStatus(409)
+            ->assertJsonPath('error.code', 'STO_RESERVATION_REQUIRED');
+        Http::assertNothingSent();
+    }
+
+    public function test_changed_peer_reservation_requires_reconciliation_without_mutation(): void
+    {
+        $f = $this->heldFixture('replacement_unavailable');
+        $input = array_replace($f['payload'], ['revision' => 4]);
+        $result = $this->postJson($this->path($f), $input)->assertStatus(409)
+            ->assertJsonPath('error.code', 'STO_RESERVATION_RECONCILIATION_REQUIRED');
+        $this->assertStringNotContainsString('never-expose', $result->getContent());
+        $this->assertSame(4, $f['repair']->refresh()->revision);
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
+        Http::assertSentCount(4);
     }
 }
