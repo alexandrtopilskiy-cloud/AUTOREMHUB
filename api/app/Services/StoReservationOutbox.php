@@ -6,6 +6,7 @@ namespace App\Services;
 
 use App\DTO\CustomerSlotDecisionDto;
 use App\DTO\TransitionDto;
+use App\DTO\UpdateRepairRequestDto;
 use App\Enums\ApprovalDecision;
 use App\Enums\OrganizationKind;
 use App\Enums\RepairStage;
@@ -164,6 +165,14 @@ final class StoReservationOutbox
                 && (int) $request->getOriginal('assigned_station_id') === (int) $binding->station_id
                 && (int) $request->assigned_station_id !== (int) $binding->station_id) {
                 $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], true);
+                $intent = $this->deliveredReleaseIntent($binding);
+                if ($intent !== null) {
+                    $destination = $request->assigned_station_id === null ? '' : Station::query()
+                        ->where('tenant_id', $request->tenant_id)->whereKey($request->assigned_station_id)->value('uuid');
+                    if (!self::isReassignment($intent) || $destination !== $intent['stationId']) {
+                        $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
+                    }
+                }
                 return;
             }
             $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
@@ -237,8 +246,8 @@ final class StoReservationOutbox
     }
 
     /**
-     * Only the two actual lifecycle decisions may create a terminal intent.
-     * A verified terminal effect is consumed through the existing transition
+     * Only actual lifecycle decisions and stage-1 reassignment may create a
+     * terminal intent. A verified terminal effect is consumed through the existing request
      * path, not by creating another command.
      */
     public function requiresTerminalIntent(RepairRequest $request, string $action): bool
@@ -271,10 +280,67 @@ final class StoReservationOutbox
             ->whereNotNull('transition_intent')
             ->where(fn ($query) => $query->where('revision', $request->revision)->orWhere('status', '<>', 'delivered'))
             ->orderByDesc('revision')->first();
-        return $row ? [
+        if (!$row) {
+            return null;
+        }
+        $reassignment = self::isReassignment(self::decode($row->transition_intent));
+        return [
             'action' => $row->action, 'status' => $row->status,
-            'revision' => (int) $row->revision, 'targetStage' => $row->action === 'release' ? 0 : 4,
-        ] : null;
+            'revision' => (int) $row->revision,
+            'targetStage' => $reassignment ? 1 : ($row->action === 'release' ? 0 : 4),
+            'kind' => $reassignment ? 'station_reassignment' : 'stage_transition',
+        ];
+    }
+
+    private static function isReassignment(?array $intent): bool
+    {
+        return $intent !== null && array_key_exists('stationId', $intent);
+    }
+
+    /** Validate the intended destination independently of the old connection
+     * used for release. Empty UUID means removing the assignment. */
+    private function reassignmentTarget(RepairRequest $request, string $stationId): ?Station
+    {
+        $target = $stationId === '' ? null : Station::query()->where('tenant_id', $request->tenant_id)
+            ->where('uuid', $stationId)->where('active', true)
+            ->whereHas('organization', fn ($query) => $query
+                ->where('tenant_id', $request->tenant_id)->where('kind', OrganizationKind::Station->value))
+            ->first();
+        if (($stationId !== '' && !$target) || (int) $target?->id === (int) $request->assigned_station_id) {
+            $this->conflict('STO_REASSIGNMENT_TARGET_UNAVAILABLE');
+        }
+        return $target;
+    }
+
+    /**
+     * Only the exact delivered reassignment intent may consume the release
+     * revision as an assignment update. No extra database state or peer payload.
+     */
+    public function verifiedReassignment(RepairRequest $request, string $stationId): bool
+    {
+        if ($request->stage !== RepairStage::ManagerRouting) {
+            return false;
+        }
+        $binding = $this->binding($request);
+        if (!$binding || $binding->remote_state !== 'RELEASED' || (int) $binding->remote_revision !== $request->revision) {
+            return false;
+        }
+        $intent = $this->deliveredReleaseIntent($binding);
+        if (!self::isReassignment($intent)) {
+            return false;
+        }
+        if ($intent['stationId'] !== $stationId) {
+            $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
+        }
+        $this->reassignmentTarget($request, $stationId);
+        return true;
+    }
+
+    private function deliveredReleaseIntent(object $binding): ?array
+    {
+        $command = DB::table(self::COMMANDS)->where('binding_id', $binding->id)->where('revision', $binding->remote_revision)
+            ->where('action', 'release')->where('status', 'delivered')->first();
+        return self::decode($command?->transition_intent);
     }
 
     private static function assertTerminalIntent(string $action, int $stage, ?array $intent): void
@@ -282,10 +348,13 @@ final class StoReservationOutbox
         if ($intent === null) {
             return;
         }
+        $reassignment = self::isReassignment($intent);
         if (!in_array([$action, $stage], [['release', 1], ['confirm', 3]], true)
-            || array_keys($intent) !== ['actorId', 'comment']
+            || array_keys($intent) !== ($reassignment ? ['actorId', 'stationId'] : ['actorId', 'comment'])
             || !is_int($intent['actorId']) || $intent['actorId'] <= 0
-            || !is_string($intent['comment']) || mb_strlen($intent['comment']) > 10000) {
+            || ($reassignment && ($action !== 'release' || !is_string($intent['stationId'])
+                || ($intent['stationId'] !== '' && !Str::isUuid($intent['stationId']))))
+            || (!$reassignment && (!is_string($intent['comment']) || mb_strlen($intent['comment']) > 10000))) {
             throw new InvalidArgumentException('Invalid local transition intent.');
         }
     }
@@ -311,7 +380,7 @@ final class StoReservationOutbox
         if ($action === 'release' && ($actor->role !== UserRole::Manager
             || !in_array('requests.manage', $actor->access_rights ?? [], true)
             || $request->stage !== RepairStage::ManagerRouting
-            || $request->review_context === ReviewContext::StationChanges)) {
+            || (!self::isReassignment($intent) && $request->review_context === ReviewContext::StationChanges))) {
             $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
         }
         if ($action === 'confirm' && ($actor->role !== UserRole::Customer
@@ -320,6 +389,9 @@ final class StoReservationOutbox
             || $request->stage !== RepairStage::CustomerApproval
             || empty($request->data['stationSlot']))) {
             $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+        }
+        if (self::isReassignment($intent)) {
+            $this->reassignmentTarget($request, $intent['stationId']);
         }
         return $actor;
     }
@@ -378,6 +450,10 @@ final class StoReservationOutbox
             $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], false);
             if ($from === RepairStage::Draft
                 || ($from === RepairStage::ManagerRouting && $to === RepairStage::Draft)) {
+                if ($from === RepairStage::ManagerRouting && (int) $binding->remote_revision === $request->revision
+                    && self::isReassignment($this->deliveredReleaseIntent($binding))) {
+                    $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
+                }
                 return;
             }
             // Only a genuinely unconnected newly assigned station may
@@ -723,14 +799,26 @@ final class StoReservationOutbox
                         $intent = self::decode($command->transition_intent);
                         $actor = $this->terminalActor($request, $command->action, $intent);
                         $service = app(RepairRequestService::class);
-                        $saved = $command->action === 'release'
-                            ? $service->transition($actor, new TransitionDto(
-                                $request->uuid, $request->revision, TransitionAction::Return, $intent['comment']))
-                            : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
-                                $request->uuid, $request->revision, ApprovalDecision::Accepted, $intent['comment']));
-                        $target = $command->action === 'release' ? RepairStage::Draft : RepairStage::WaitingVehicle;
-                        if ($saved->stage !== $target) {
-                            $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+                        if (self::isReassignment($intent)) {
+                            $destination = $this->reassignmentTarget($request, $intent['stationId']);
+                            $saved = $service->update($actor, new UpdateRepairRequestDto(
+                                $request->uuid, $request->revision, ['stationId' => $intent['stationId']],
+                                stationId: $intent['stationId'],
+                            ));
+                            if ($saved->stage !== RepairStage::ManagerRouting
+                                || (int) $saved->assigned_station_id !== (int) $destination?->id) {
+                                $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
+                            }
+                        } else {
+                            $saved = $command->action === 'release'
+                                ? $service->transition($actor, new TransitionDto(
+                                    $request->uuid, $request->revision, TransitionAction::Return, $intent['comment']))
+                                : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
+                                    $request->uuid, $request->revision, ApprovalDecision::Accepted, $intent['comment']));
+                            $target = $command->action === 'release' ? RepairStage::Draft : RepairStage::WaitingVehicle;
+                            if ($saved->stage !== $target) {
+                                $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+                            }
                         }
                     });
                 } catch (\Throwable) {
