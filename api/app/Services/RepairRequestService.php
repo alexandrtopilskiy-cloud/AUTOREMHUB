@@ -250,7 +250,7 @@ final class RepairRequestService
             $eventDto = RequestEventDto::fromRequest(
                 $req,
                 $userDto,
-                $action,
+                $result['eventAction'] ?? $action,
                 $result['comment'] ?? $action,
                 $result['details'] ?? [],
             );
@@ -1290,6 +1290,23 @@ final class RepairRequestService
         );
     }
 
+    /** Enqueue after the source revision and audit event are persisted, in
+     * the same transaction. The original decision is applied only on receipt. */
+    private function queueTerminalTransition(RepairRequest $req, UserDto $user, string $action, string $comment): array
+    {
+        return [
+            'eventAction' => 'sto_reservation_transition_pending',
+            'comment' => $action === 'release' ? 'Ожидается освобождение резерва СТО' : 'Ожидается подтверждение записи СТО',
+            'details' => ['action' => $action, 'from' => $req->stage->value, 'target' => $action === 'release' ? 0 : 4],
+            'after' => static function (RequestEvent $event) use ($req, $user, $action, $comment): void {
+                app(StoReservationOutbox::class)->enqueue(
+                    $user->tenantId, $req->uuid, $req->revision, $action,
+                    transitionIntent: ['actorId' => $user->userId, 'comment' => $comment],
+                );
+            },
+        ];
+    }
+
     private function handleCustomerSlotDecision(RepairRequest $req, UserDto $userDto, CustomerSlotDecisionDto $dto): array
     {
         $this->flag($req, $userDto, 'canCustomerSlotDecide');
@@ -1300,6 +1317,9 @@ final class RepairRequestService
             $this->assertHasWorks($req);
             if ($stationSlot === '') {
                 Input::fail('СТО не указала новое время визита');
+            }
+            if (app(StoReservationOutbox::class)->requiresTerminalIntent($req, 'confirm')) {
+                return $this->queueTerminalTransition($req, $userDto, 'confirm', $dto->comment);
             }
             $slot = $stationSlot;
         } else {
@@ -1513,6 +1533,11 @@ final class RepairRequestService
 
         $to = $this->transitionTarget($req, $from, $dto->action);
         $this->assertStationNotDeclined($req, $from, $to, $dto->action, $dto->confirmDeclinedStation);
+
+        if ($from === RepairStage::ManagerRouting && $to === RepairStage::Draft
+            && app(StoReservationOutbox::class)->requiresTerminalIntent($req, 'release')) {
+            return $this->queueTerminalTransition($req, $userDto, 'release', $dto->comment);
+        }
 
         $reviewContext = $req->review_context;
         $changes = $from === RepairStage::ManagerRouting ? $this->estimateChanges($req) : [];

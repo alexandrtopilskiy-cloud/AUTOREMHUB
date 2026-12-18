@@ -8,6 +8,7 @@ use App\Enums\RepairStage;
 use App\Enums\UserRole;
 use App\Services\RepairRequestCalculator;
 use App\Services\RepairRequestService;
+use App\Services\StoReservationOutbox;
 use App\Services\Workflow;
 use App\Services\WorkChangeService;
 use App\Support\AgentDiscount;
@@ -83,6 +84,7 @@ final class RepairRequestResource extends JsonResource
             'number'                 => $this->number,
             'revision'               => $this->revision,
             'stage'                  => $this->stage->value,
+            'stoReservationTransition' => app(StoReservationOutbox::class)->terminalTransitionSnapshot($this->resource),
             'createdAt'              => $this->created_at->toISOString(),
             'updatedAt'              => $this->updated_at->toISOString(),
             'estimateVersion'        => $this->estimate_version,
