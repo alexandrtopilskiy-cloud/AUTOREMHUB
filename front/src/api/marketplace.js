@@ -6,6 +6,7 @@
  */
 
 import { http, ApiError, apiConfig } from "./client.js";
+import { createStoSchedulingApi } from "./stoScheduling.js";
 import { roleLabels, requestFields } from "../data/permissions.js";
 
 /* ─── Константы ─── */
@@ -182,6 +183,7 @@ async function command(key, path, revision, body = {}, method = "POST") {
 /* ─── Публичный API ─── */
 
 export const marketplaceApi = {
+    ...createStoSchedulingApi(http),
     /* ─── Аутентификация ─── */
 
     /**

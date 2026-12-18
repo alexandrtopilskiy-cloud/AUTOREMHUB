@@ -66,6 +66,27 @@ final class RepairRequestResource extends JsonResource
         $driver = $this->driverRecord;
         $station = $this->stationRecord;
         $timezone = (string) config('sto.service_timezone');
+        $permissions = Workflow::permissions($this->resource, $dto);
+        $reservationOutbox = app(StoReservationOutbox::class);
+        $reservationTransition = $reservationOutbox->terminalTransitionSnapshot($this->resource);
+        // Presentation only; the selection endpoint still checks access, identity and revision.
+        $canChooseTime = $user->hasPlatformAccess() && (
+            ($permissions['canStationDecide'] && $station !== null
+                && (int) $station->organization_id === (int) $user->organization_id
+                && in_array('requests.station', $user->access_rights ?? [], true))
+            || ($permissions['canCustomerSlotDecide']
+                && (int) $this->customer_organization_id === (int) $user->organization_id
+                && in_array('requests.view', $user->access_rights ?? [], true))
+        );
+        $timeRebookMode = null;
+        if ($canChooseTime) {
+            $timeRebookMode = match (true) {
+                $reservationTransition !== null => 'blocked',
+                !$reservationOutbox->requiresDecisionRebook($this->resource) => 'legacy',
+                StoReservationOutbox::flowEnabled() => 'select',
+                default => 'blocked',
+            };
+        }
 
         $data = array_replace(
             array_fill_keys(Workflow::TEXT_FIELDS, ''),
@@ -84,7 +105,8 @@ final class RepairRequestResource extends JsonResource
             'number'                 => $this->number,
             'revision'               => $this->revision,
             'stage'                  => $this->stage->value,
-            'stoReservationTransition' => app(StoReservationOutbox::class)->terminalTransitionSnapshot($this->resource),
+            'stoReservationTransition' => $reservationTransition,
+            'stoTimeRebookMode'       => $timeRebookMode,
             'createdAt'              => $this->created_at->toISOString(),
             'updatedAt'              => $this->updated_at->toISOString(),
             'estimateVersion'        => $this->estimate_version,
@@ -172,7 +194,7 @@ final class RepairRequestResource extends JsonResource
             ...app(\App\Services\StockService::class)->presentRequest($this->resource, $dto->role),
 
             // Permissions
-            'permissions' => array_merge(Workflow::permissions($this->resource, $dto), [
+            'permissions' => array_merge($permissions, [
                 'canViewRepairEstimate' => $dto->role !== UserRole::Customer || $this->stage->value >= RepairStage::CustomerApproval->value
                     || $this->periods->contains(fn ($period) => (int) $period->getRawOriginal('stage') >= RepairStage::CustomerApproval->value),
             ]),

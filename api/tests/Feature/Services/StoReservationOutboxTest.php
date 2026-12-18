@@ -1210,6 +1210,8 @@ final class StoReservationOutboxTest extends TestCase
     ): void {
         $f = $this->decisionRebookFixture($source, $estimateChanged, $outcome);
         $original = $f['repair']->data;
+        $this->actingAs($f['actor']);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()->assertJsonPath('request.stoTimeRebookMode', 'select');
         $id = $this->selectDecisionRebook($f);
         $row = $this->row($id);
         $saved = $f['repair']->refresh();
@@ -1226,7 +1228,8 @@ final class StoReservationOutboxTest extends TestCase
         ], json_decode($row->transition_intent, true));
         $url = '/api/requests/'.$saved->uuid;
         $this->getJson($url)->assertOk()->assertJsonPath('request.stoReservationTransition.kind', 'time_rebook')
-            ->assertJsonPath('request.stoReservationTransition.targetStage', $target);
+            ->assertJsonPath('request.stoReservationTransition.targetStage', $target)
+            ->assertJsonPath('request.stoTimeRebookMode', 'blocked');
         $this->assertCount(0, $f['attempts']->rebook);
         $this->assertSame(2, $f['attempts']->preview);
         $this->assertSame(1, $this->outbox()->deliverDue());
@@ -1251,6 +1254,30 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertArrayNotHasKey('replacement', $payload['availability']);
         $this->assertSame($id, $payload['commandId']);
         $this->assertSame($outcome === 'lost' ? 1 : 0, $f['attempts']->status);
+    }
+
+    public function test_time_rebook_mode_is_blocked_for_held_request_when_flow_disabled(): void
+    {
+        $f = $this->decisionRebookFixture(3);
+        config(['sto_integration.reservation_flow' => false]);
+        $this->actingAs($f['actor']);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoTimeRebookMode', 'blocked');
+        $this->assertSame(0, $f['attempts']->preview);
+        $this->assertCount(0, $f['attempts']->rebook);
+    }
+
+    public function test_time_rebook_mode_preserves_legacy_for_unconnected_station(): void
+    {
+        $f = $this->fixture();
+        $f['connection']->delete();
+        $f['repair']->forceFill(['stage' => 3])->save();
+        config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true]);
+        $url = '/api/requests/'.$f['repair']->uuid;
+        $this->actingAs($f['customer']);
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stoTimeRebookMode', 'legacy');
+        $this->actingAs($f['manager']);
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stoTimeRebookMode', null);
     }
 
     public function test_rebook_conflict_preserves_old_hold_and_fences_decision(): void
