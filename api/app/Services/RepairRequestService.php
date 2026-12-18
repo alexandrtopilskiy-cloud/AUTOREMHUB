@@ -413,6 +413,28 @@ final class RepairRequestService
                 $this->validateLocalTimeFields($dto->rawPatch);
                 $this->validateMileage($dto->rawPatch);
 
+                // A connected held station cannot be abandoned by a local
+                // assignment patch. Persist the destination only as intent
+                // until the exact release of the original station is verified.
+                $verifiedReassignment = false;
+                if ($req->stage === RepairStage::ManagerRouting && $dto->stationId !== null) {
+                    $target = $this->resolveStationTarget($req, $dto->stationId);
+                    if ((int) $target?->id !== (int) $req->assigned_station_id) {
+                        $outbox = app(StoReservationOutbox::class);
+                        if ($outbox->requiresTerminalIntent($req, 'release')) {
+                            if ($dto->rawPatch !== ['stationId' => $dto->stationId]
+                                || $dto->vehicleId !== null || $dto->contactId !== null || $dto->driverId !== null
+                                || $dto->reasonId !== null || $dto->reasonSubtypeId !== null || $dto->laborRateType !== null
+                                || $dto->works !== null || $dto->parts !== null) {
+                                throw new ApiException(409, 'STO_REASSIGNMENT_SEPARATE_PATCH',
+                                    'Сначала смените СТО отдельным сохранением, затем измените остальные поля заявки.');
+                            }
+                            return $this->queueStationReassignment($req, $userDto, $target?->uuid ?? '');
+                        }
+                        $verifiedReassignment = $outbox->verifiedReassignment($req, $dto->stationId);
+                    }
+                }
+
                 // 3. Применение изменений (используем DTO для явных полей)
                 $this->applyVehicleChange($req, $userDto, $dto->vehicleId);
                 $this->applyContactChange($req, $dto->contactId);
@@ -428,8 +450,13 @@ final class RepairRequestService
                     array_intersect_key($dto->rawPatch, array_flip(Workflow::TEXT_FIELDS)),
                 );
 
-                if (array_key_exists('slot', $dto->rawPatch)) {
+                if (array_key_exists('slot', $dto->rawPatch) || $verifiedReassignment) {
                     $req->data = array_replace($req->data, ['stationSlot' => '']);
+                }
+                if ($verifiedReassignment) {
+                    // The newly assigned station must approve the estimate
+                    // and time itself: never skip stage 2 using old STO context.
+                    $req->review_context = ReviewContext::Initial;
                 }
 
                 $this->assertMileageNotLessThanPrevious($req);
@@ -670,12 +697,8 @@ final class RepairRequestService
         $req->driver_snapshot = $driver->snapshot();
     }
 
-    private function applyStationChange(RepairRequest $req, ?string $stationId): void
+    private function resolveStationTarget(RepairRequest $req, string $stationId): ?Station
     {
-        if ($stationId === null) {
-            return;
-        }
-
         $station = $stationId === ''
             ? null
             : Station::query()
@@ -687,8 +710,29 @@ final class RepairRequestService
         if ($stationId !== '' && !$station) {
             Input::fail('Выберите доступную СТО');
         }
+        return $station;
+    }
 
-        $req->assigned_station_id = $station?->id;
+    private function applyStationChange(RepairRequest $req, ?string $stationId): void
+    {
+        if ($stationId !== null) {
+            $req->assigned_station_id = $this->resolveStationTarget($req, $stationId)?->id;
+        }
+    }
+
+    private function queueStationReassignment(RepairRequest $req, UserDto $user, string $stationId): array
+    {
+        return [
+            'eventAction' => 'sto_reservation_reassignment_pending',
+            'comment' => 'Ожидается освобождение резерва прежней СТО перед переназначением',
+            'details' => ['action' => 'release', 'from' => $req->stage->value, 'target' => $req->stage->value],
+            'after' => static function () use ($req, $user, $stationId): void {
+                app(StoReservationOutbox::class)->enqueue(
+                    $user->tenantId, $req->uuid, $req->revision, 'release',
+                    transitionIntent: ['actorId' => $user->userId, 'stationId' => $stationId],
+                );
+            },
+        ];
     }
 
     private function applyReasonChange(RepairRequest $req, UserDto $userDto, ?string $reasonId): void

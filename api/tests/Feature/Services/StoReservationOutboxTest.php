@@ -6,9 +6,11 @@ namespace Tests\Feature\Services;
 
 use App\DTO\CustomerSlotDecisionDto;
 use App\DTO\TransitionDto;
+use App\DTO\UpdateRepairRequestDto;
 use App\DTO\UserDto;
 use App\Enums\ApprovalDecision;
 use App\Enums\RepairStage;
+use App\Enums\ReviewContext;
 use App\Enums\TransitionAction;
 use App\Exceptions\ApiException;
 use App\Models\Organization;
@@ -726,7 +728,7 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->where('remote_state', 'RELEASED')->count());
     }
 
-    private function terminalFixture(string $action, bool $loseReceipt = false, bool $localFailure = false): array
+    private function terminalFixture(string $action, bool $loseReceipt = false, bool $localFailure = false, ?callable $beforeReceipt = null): array
     {
         $f = $this->fixture();
         config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true]);
@@ -739,7 +741,7 @@ final class StoReservationOutboxTest extends TestCase
         // Laravel records completed HTTP exchanges, not attempts whose fake
         // throws a transport exception. Record every attempt independently.
         $f['attempts'] = (object) ['hold' => 0, 'terminal' => [], 'status' => 0];
-        Http::fake(function (ClientRequest $request) use ($f, $path, $receipt, $loseReceipt, $localFailure) {
+        Http::fake(function (ClientRequest $request) use ($f, $path, $receipt, $loseReceipt, $localFailure, $beforeReceipt) {
             if ($request->method() === 'GET') {
                 $f['attempts']->status++;
                 return Http::response($receipt);
@@ -750,6 +752,9 @@ final class StoReservationOutboxTest extends TestCase
                     'revision' => $f['repair']->revision,
                     'payload' => $request->data(),
                 ];
+                if ($beforeReceipt !== null) {
+                    $beforeReceipt();
+                }
                 if ($localFailure) {
                     // Simulate corrupted local workflow after the remote mutation.
                     $f['repair']->periods()->delete();
@@ -927,5 +932,185 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(1, $this->outbox()->deliverDue());
         $this->getJson($url)->assertOk()->assertJsonPath('request.stage', 4)
             ->assertJsonPath('request.revision', 5)->assertJsonPath('request.stoReservationTransition', null);
+    }
+
+    private function patchStation(array $f, string $stationId, array $extra = []): RepairRequest
+    {
+        return app(RepairRequestService::class)->update($f['manager'], new UpdateRepairRequestDto(
+            $f['repair']->uuid, $f['repair']->revision, ['stationId' => $stationId] + $extra, stationId: $stationId,
+        ));
+    }
+
+    public static function reassignmentDestinations(): array
+    {
+        return ['connected' => ['connected'], 'unconnected' => ['unconnected'], 'remove assignment' => ['none']];
+    }
+
+    #[DataProvider('reassignmentDestinations')]
+    public function test_reassignment_finishes_only_after_release_of_old_station(string $destination): void
+    {
+        $f = $this->terminalFixture('release');
+        $station = $destination === 'none' ? null : $this->alternateStation($f, $destination === 'connected')[0];
+        $original = $this->binding($f);
+        $oldSlot = $f['repair']->data['slot'];
+        $f['repair']->forceFill([
+            'review_context' => ReviewContext::StationChanges,
+            'data' => array_replace($f['repair']->data, ['stationSlot' => $oldSlot]),
+        ])->save();
+        $saved = $this->patchStation($f, $station?->uuid ?? '');
+        $row = $this->terminalRow($f);
+        $this->assertSame(1, $saved->stage->value);
+        $this->assertSame(4, $saved->revision);
+        $this->assertSame((int) $original->station_id, (int) $saved->assigned_station_id);
+        $this->assertSame($oldSlot, $saved->data['stationSlot']);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame('pending', $row->status);
+        $this->assertSame(['actorId' => $f['manager']->id, 'stationId' => $station?->uuid ?? ''],
+            json_decode($row->transition_intent, true));
+        $status = $this->outbox()->terminalTransitionSnapshot($saved);
+        $this->assertSame('station_reassignment', $status['kind']);
+        $this->assertSame(1, $status['targetStage']);
+        Http::assertSentCount(1);
+
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        $saved->refresh();
+        $row = $this->terminalRow($f);
+        $this->assertSame('delivered', $row->status);
+        $this->assertSame(1, $saved->stage->value);
+        $this->assertSame(5, $saved->revision);
+        $this->assertSame($station?->id, $saved->assigned_station_id);
+        $this->assertSame('', $saved->data['stationSlot']);
+        $this->assertSame($oldSlot, $saved->data['slot']);
+        $this->assertSame(ReviewContext::Initial, $saved->review_context);
+        $this->assertSame(0, $saved->approvals()->count());
+        $this->assertNull($this->outbox()->terminalTransitionSnapshot($saved));
+        $history = $this->binding($f);
+        $this->assertSame('RELEASED', $history->remote_state);
+        $this->assertSame($original->station_id, $history->station_id);
+        $this->assertSame($original->connection_id, $history->connection_id);
+        $this->assertSame($original->remote_reservation_id, $history->remote_reservation_id);
+        $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $saved->id)->count());
+        $this->assertCount(1, $f['attempts']->terminal);
+        $this->assertArrayNotHasKey('stationId', $f['attempts']->terminal[0]['payload']);
+        Http::assertSent(fn (ClientRequest $request) => $request->url() === self::BASE.'/'.$original->remote_reservation_id.'/release'
+            && $request->hasHeader('Authorization', 'Bearer '.str_repeat('z', 43)));
+        Http::assertSentCount(2);
+
+        if ($destination === 'unconnected') {
+            $this->outbox()->assertTransitionReady($saved, RepairStage::StationApproval);
+        } else {
+            // New connected station requires its own reservation. With no
+            // station assigned, routing also cannot continue.
+            $this->expectConflict('STO_RESERVATION_TRANSITION_REQUIRED',
+                fn () => $this->outbox()->assertTransitionReady($saved, RepairStage::StationApproval));
+        }
+    }
+
+    public function test_combined_station_patch_requires_separate_save_without_releasing(): void
+    {
+        $f = $this->terminalFixture('release');
+        [$target] = $this->alternateStation($f, false);
+        $this->expectConflict('STO_REASSIGNMENT_SEPARATE_PATCH',
+            fn () => $this->patchStation($f, $target->uuid, ['routeComment' => 'Другая правка']));
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
+        Http::assertSentCount(1);
+    }
+
+    public function test_same_station_does_not_release_the_reservation(): void
+    {
+        $f = $this->terminalFixture('release');
+        $saved = $this->patchStation($f, $f['repair']->stationRecord->uuid);
+        $this->assertSame(4, $saved->revision);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertNull($this->outbox()->terminalTransitionSnapshot($saved));
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $saved->id)->count());
+        Http::assertSentCount(1);
+    }
+
+    public function test_destination_deactivated_before_send_preserves_old_hold(): void
+    {
+        $f = $this->terminalFixture('release');
+        [$target] = $this->alternateStation($f, false);
+        $oldStation = $f['repair']->assigned_station_id;
+        $this->patchStation($f, $target->uuid);
+        $target->forceFill(['active' => false])->save();
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->terminalRow($f)->status);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame($oldStation, $f['repair']->refresh()->assigned_station_id);
+        Http::assertSentCount(1);
+    }
+
+    public function test_station_patch_http_202_then_get_observes_new_assignment(): void
+    {
+        $f = $this->terminalFixture('release');
+        [$target] = $this->alternateStation($f, false);
+        $oldStation = $f['repair']->stationRecord->uuid;
+        $url = '/api/requests/'.$f['repair']->uuid;
+        $this->actingAs($f['manager']);
+        $this->patchJson($url, ['revision' => 3, 'stationId' => $target->uuid])
+            ->assertStatus(202)->assertJsonPath('request.stage', 1)
+            ->assertJsonPath('request.stationId', $oldStation)
+            ->assertJsonPath('request.stoReservationTransition.kind', 'station_reassignment')
+            ->assertJsonPath('request.stoReservationTransition.status', 'pending');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stage', 1)
+            ->assertJsonPath('request.revision', 5)
+            ->assertJsonPath('request.stationId', $target->uuid)
+            ->assertJsonPath('request.stoReservationTransition', null);
+    }
+
+    public function test_other_tenant_destination_is_rejected_without_release(): void
+    {
+        $f = $this->terminalFixture('release');
+        $other = $this->fixture();
+        $this->actingAs($f['manager']);
+        $this->patchJson('/api/requests/'.$f['repair']->uuid, [
+            'revision' => 3, 'stationId' => $other['repair']->stationRecord->uuid,
+        ])->assertStatus(422);
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
+        Http::assertSentCount(1);
+    }
+
+    public function test_destination_lost_during_release_keeps_verified_receipt_for_review(): void
+    {
+        $target = null;
+        $f = $this->terminalFixture('release', beforeReceipt: function () use (&$target): void {
+            $target->forceFill(['active' => false])->save();
+        });
+        [$target] = $this->alternateStation($f, false);
+        $oldStation = $f['repair']->assigned_station_id;
+        $this->patchStation($f, $target->uuid);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $row = $this->terminalRow($f);
+        $this->assertSame('needs_review', $row->status);
+        $this->assertSame('RELEASED', json_decode($row->receipt, true)['state']);
+        $this->assertSame('RELEASED', $this->binding($f)->remote_state);
+        $this->assertSame($oldStation, $f['repair']->refresh()->assigned_station_id);
+        $this->assertSame(4, $f['repair']->revision);
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW',
+            fn () => $this->outbox()->assertRequestMutable($f['repair']));
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        Http::assertSentCount(2);
+    }
+
+    public function test_reassignment_completes_after_status_reconciliation_without_second_release(): void
+    {
+        $f = $this->terminalFixture('release', loseReceipt: true);
+        [$target] = $this->alternateStation($f, false);
+        $this->patchStation($f, $target->uuid);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        $this->assertSame('status', $this->terminalRow($f)->resolution);
+        $this->assertSame('delivered', $this->terminalRow($f)->status);
+        $this->assertSame($target->id, $f['repair']->refresh()->assigned_station_id);
+        $this->assertCount(1, $f['attempts']->terminal);
+        $this->assertSame(1, $f['attempts']->status);
+        Http::assertSentCount(2);
     }
 }

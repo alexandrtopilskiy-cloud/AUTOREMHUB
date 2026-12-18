@@ -118,7 +118,7 @@ final class RepairRequestController
             ->setStatusCode(201);
     }
 
-    public function update(UpdateRepairRequestRequest $request, string $id): RepairRequestResource
+    public function update(UpdateRepairRequestRequest $request, string $id): RepairRequestResource|JsonResponse
     {
         $userDto = UserDto::fromUserModel($request->user());
         $document = RepairRequest::resolveFor(dto: $userDto, key: $id);
@@ -127,7 +127,7 @@ final class RepairRequestController
         $dto = UpdateRepairRequestDto::fromRequest($request, $id);
         $document = $this->service->update(user: $request->user(), dto: $dto);
 
-        return new RepairRequestResource($document);
+        return $this->transitionResponse($document);
     }
 
     public function destroy(Request $request, string $id): JsonResponse
