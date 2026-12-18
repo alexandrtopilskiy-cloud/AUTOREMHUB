@@ -1213,6 +1213,43 @@ final class RepairRequestService
         );
     }
 
+    /** Validate the ordinary decision before queuing it. The proposed slot
+     * and approvals stay untouched until STO verifies the replacement. */
+    public function prepareRebookDecision(RepairRequest $req, UserDto $actor, string $slot, string $comment): array
+    {
+        if ($req->stage === RepairStage::StationApproval) {
+            $this->flag($req, $actor, 'canStationDecide');
+            $oldSlot = (string) ($req->data['slot'] ?? '');
+            $estimateChanged = $this->estimateChangedSinceReview($req);
+            if (!$estimateChanged) {
+                $this->validateManagerReviewStage($req);
+            }
+            $target = $estimateChanged ? RepairStage::ManagerRouting : RepairStage::CustomerApproval;
+        } else {
+            $this->flag($req, $actor, 'canCustomerSlotDecide');
+            $oldSlot = (string) ($req->data['stationSlot'] ?? '');
+            $target = RepairStage::ManagerRouting;
+        }
+        if ($slot === '' || $slot === $oldSlot) {
+            Input::fail('Выберите другое время визита');
+        }
+        return ['actorId' => $actor->userId, 'comment' => $comment, 'slot' => $slot, 'targetStage' => $target->value];
+    }
+
+    /** Connected stations use the authoritative STO route (including its
+     * 15-minute grid); legacy manual decisions retain local validation. */
+    private function validateRescheduledSlot(RepairRequest $req, UserDto $actor, string $field, string $slot, string $comment): void
+    {
+        $outbox = app(StoReservationOutbox::class);
+        if ($outbox->verifiedDecisionRebook($req, $actor, $slot, $comment)) {
+            return;
+        }
+        if ($outbox->requiresDecisionRebook($req)) {
+            throw new ApiException(409, 'STO_RESERVATION_SELECTION_REQUIRED', 'Выберите новое доступное время в расписании СТО.');
+        }
+        $this->validateLocalTimeFields([$field => $slot]);
+    }
+
     private function handleStationDecision(RepairRequest $req, UserDto $userDto, StationDecisionDto $dto): array
     {
         $this->flag($req, $userDto, 'canStationDecide');
@@ -1243,7 +1280,7 @@ final class RepairRequestService
                 Input::fail('Выберите другое время визита', 'stationSlot');
             }
 
-            $this->validateLocalTimeFields(['stationSlot' => $stationSlot]);
+            $this->validateRescheduledSlot($req, $userDto, 'stationSlot', $stationSlot, $dto->comment);
             $req->data = array_replace($req->data, ['stationSlot' => $stationSlot]);
             $this->recalculatePlannedCompletion($req);
         }
@@ -1371,7 +1408,7 @@ final class RepairRequestService
             if ($slot === '' || $slot === $stationSlot) {
                 Input::fail('Выберите другое время визита', 'slot');
             }
-            $this->validateLocalTimeFields(['slot' => $slot]);
+            $this->validateRescheduledSlot($req, $userDto, 'slot', $slot, $dto->comment);
             $stationSlot = '';
         }
 

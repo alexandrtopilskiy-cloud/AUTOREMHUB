@@ -28,10 +28,10 @@ final class StoReservationSelectionService
     }
 
     /**
-     * Stage-1 manager selection. Re-fetch the exact advisory route before
-     * taking the request lock. Under that lock, recheck local authorization
-     * and inputs, save the new proposed slot + revision, and persist the
-     * command in the same transaction. The worker alone contacts STO for a
+     * Stage-1 manager selection or explicit stage-2/3 rescheduled decision.
+     * Re-fetch the exact advisory route before taking the request lock.
+     * Under that lock, recheck authorization and persist the command with
+     * the new revision. Decisions retain the previous local time until receipt. The worker alone contacts STO for a
      * mutation. A selection response never claims that capacity is held.
      */
     public function select(User $user, string $uuid, int $revision, array $input): array
@@ -40,21 +40,37 @@ final class StoReservationSelectionService
         if ($revision >= 2147483647) {
             throw new ApiException(409, 'STO_STALE_REQUEST', 'Невозможно создать следующую ревизию заявки.');
         }
-        $selection = $this->availability->prepareSelection($user, $uuid, $revision, $input);
+        $forDecision = ($input['decision'] ?? null) === 'rescheduled';
+        abort_if(!$forDecision && array_key_exists('comment', $input), 422);
+        $selection = $this->availability->prepareSelection($user, $uuid, $revision, $input, $forDecision);
         $route = $selection['route'];
         $slot = CarbonImmutable::parse($route['start'])->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i');
         $commandId = null;
         $actor = UserDto::fromUserModel(User::query()->findOrFail($user->id));
 
         $saved = $this->requests->mutate($actor, $uuid, $revision, 'sto_reservation_selection',
-            function (RepairRequest $request) use ($user, $uuid, $revision, $input, $selection, $route, $slot, &$commandId): array {
+            function (RepairRequest $request) use ($user, $uuid, $revision, $input, $selection, $route, $slot, $forDecision, &$commandId): array {
                 $this->assertEnabled();
                 $currentUser = User::query()->findOrFail($user->id);
-                $this->availability->assertSelectionCurrent($currentUser, $uuid, $revision, $input, $selection);
+                $this->availability->assertSelectionCurrent($currentUser, $uuid, $revision, $input, $selection, $forDecision);
                 $permissions = Workflow::permissions($request, UserDto::fromUserModel($currentUser));
-                abort_unless(in_array('slot', $permissions['editableFields'], true), 403);
-
                 $action = $this->outbox->selectionAction($request, $selection['availability'], $route);
+                if ($forDecision) {
+                    if ($action !== 'rebook') {
+                        throw new ApiException(409, 'STO_RESERVATION_REQUIRED', 'Для переноса требуется действующий резерв.');
+                    }
+                    $intent = $this->requests->prepareRebookDecision($request, UserDto::fromUserModel($currentUser), $slot, $input['comment'] ?? '');
+                    return [
+                        'eventAction' => 'sto_reservation_transition_pending',
+                        'comment' => 'Ожидается перенос резерва СТО',
+                        'details' => ['action' => 'rebook', 'from' => $request->stage->value, 'target' => $intent['targetStage']],
+                        'after' => function () use ($request, $selection, $route, $intent, &$commandId): void {
+                            $commandId = $this->outbox->enqueue($request->tenant_id, $request->uuid, $request->revision,
+                                'rebook', $selection['availability'], $route, $intent);
+                        },
+                    ];
+                }
+                abort_unless(in_array('slot', $permissions['editableFields'], true), 403);
                 $request->data = array_replace($request->data, ['slot' => $slot, 'stationSlot' => '']);
                 // This is the tentative plan. It becomes a verified route
                 // only after delivery; pending/review prevents advancement.

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\DTO\CustomerSlotDecisionDto;
+use App\DTO\StationDecisionDto;
+use App\DTO\UserDto;
 use App\DTO\TransitionDto;
 use App\DTO\UpdateRepairRequestDto;
 use App\Enums\ApprovalDecision;
@@ -297,13 +299,40 @@ final class StoReservationOutbox
         return true;
     }
 
+    /** Manual reschedules cannot abandon a connected reservation. */
+    public function requiresDecisionRebook(RepairRequest $request): bool
+    {
+        return $this->binding($request)?->remote_state === 'HELD'
+            || (self::flowEnabled() && !$this->genuinelyUnconnected($request));
+    }
+
+    /** Only an exact delivered decision intent at the current revision may
+     * bypass legacy manual-time validation in the normal decision handler. */
+    public function verifiedDecisionRebook(RepairRequest $request, UserDto $actor, string $slot, string $comment): bool
+    {
+        $binding = $this->binding($request);
+        if (!$binding || $binding->remote_state !== 'HELD' || (int) $binding->remote_revision !== $request->revision) {
+            return false;
+        }
+        $row = DB::table(self::COMMANDS)->where('binding_id', $binding->id)->where('revision', $request->revision)
+            ->where('source_stage', $request->stage->value)->where('action', 'rebook')->where('status', 'delivered')->first();
+        $intent = self::decode($row?->transition_intent);
+        if ($intent === null || ($intent['actorId'] ?? null) !== $actor->userId
+            || ($intent['slot'] ?? null) !== $slot || ($intent['comment'] ?? null) !== $comment) {
+            return false;
+        }
+        $this->assertDeliveredEffect($request, $binding, 'HELD', ['rebook'], true);
+        $this->assertRouteSlot($slot, self::decode($binding->remote_route));
+        return true;
+    }
+
     /** Local-only status to accompany the regular authorized request resource.
      * A delivered intent is visible at its queued revision (e.g. response
      * racing with the worker); after the successful transition it disappears.
      */
     public function terminalTransitionSnapshot(RepairRequest $request): ?array
     {
-        if (!in_array($request->stage, [RepairStage::ManagerRouting, RepairStage::CustomerApproval], true)) {
+        if (!in_array($request->stage, [RepairStage::ManagerRouting, RepairStage::StationApproval, RepairStage::CustomerApproval], true)) {
             return null;
         }
         $row = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
@@ -313,12 +342,13 @@ final class StoReservationOutbox
         if (!$row) {
             return null;
         }
-        $reassignment = self::isReassignment(self::decode($row->transition_intent));
+        $intent = self::decode($row->transition_intent);
+        $reassignment = self::isReassignment($intent);
         return [
             'action' => $row->action, 'status' => $row->status,
             'revision' => (int) $row->revision,
-            'targetStage' => $reassignment ? 1 : ($row->action === 'release' ? 0 : 4),
-            'kind' => $reassignment ? 'station_reassignment' : 'stage_transition',
+            'targetStage' => $row->action === 'rebook' ? ($intent['targetStage'] ?? null) : ($reassignment ? 1 : ($row->action === 'release' ? 0 : 4)),
+            'kind' => $row->action === 'rebook' ? 'time_rebook' : ($reassignment ? 'station_reassignment' : 'stage_transition'),
         ];
     }
 
@@ -378,6 +408,16 @@ final class StoReservationOutbox
         if ($intent === null) {
             return;
         }
+        if ($action === 'rebook') {
+            if (array_keys($intent) !== ['actorId', 'comment', 'slot', 'targetStage']
+                || !is_int($intent['actorId']) || $intent['actorId'] <= 0
+                || !is_string($intent['comment']) || mb_strlen($intent['comment']) > 10000
+                || !is_string($intent['slot']) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/D', $intent['slot'])
+                || !in_array([$stage, $intent['targetStage']], [[2, 1], [2, 3], [3, 1]], true)) {
+                throw new InvalidArgumentException('Invalid local rebook decision intent.');
+            }
+            return;
+        }
         $reassignment = self::isReassignment($intent);
         if (!in_array([$action, $stage], [['release', 1], ['confirm', 3]], true)
             || array_keys($intent) !== ($reassignment ? ['actorId', 'stationId'] : ['actorId', 'comment'])
@@ -419,6 +459,23 @@ final class StoReservationOutbox
             || $request->stage !== RepairStage::CustomerApproval
             || empty($request->data['stationSlot']))) {
             $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+        }
+        if ($action === 'rebook') {
+            $station = $this->assignedStation($request);
+            $stageTwo = $request->stage === RepairStage::StationApproval;
+            $authorized = $stageTwo
+                ? $actor->role === UserRole::Station && $station !== null
+                    && (int) $actor->organization_id === (int) $station->organization_id
+                    && in_array('requests.station', $actor->access_rights ?? [], true)
+                : $request->stage === RepairStage::CustomerApproval && $actor->role === UserRole::Customer
+                    && (int) $actor->organization_id === (int) $request->customer_organization_id
+                    && in_array('requests.view', $actor->access_rights ?? [], true);
+            $permissions = Workflow::permissions($request, UserDto::fromUserModel($actor));
+            $oldSlot = (string) ($request->data[$stageTwo ? 'slot' : 'stationSlot'] ?? '');
+            if (!$authorized || !$permissions[$stageTwo ? 'canStationDecide' : 'canCustomerSlotDecide']
+                || $oldSlot === $intent['slot']) {
+                $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+            }
         }
         if (self::isReassignment($intent)) {
             $this->reassignmentTarget($request, $intent['stationId']);
@@ -569,6 +626,11 @@ final class StoReservationOutbox
     private function assertRouteTime(RepairRequest $request, array $route): void
     {
         $slot = (string) (($request->data['stationSlot'] ?? '') ?: ($request->data['slot'] ?? ''));
+        $this->assertRouteSlot($slot, $route);
+    }
+
+    private function assertRouteSlot(string $slot, array $route): void
+    {
         $start = DateTimeImmutable::createFromFormat('!Y-m-d\TH:i', $slot, new DateTimeZone((string) config('sto.service_timezone')));
         if ($start === false || $start->format('Y-m-d\TH:i') !== $slot
             || $start->getTimestamp() * 1000 !== StoAvailabilityContract::utcMillis($route['start'] ?? null)) {
@@ -672,7 +734,11 @@ final class StoReservationOutbox
             $workSnapshotHash = null;
             if ($placement) {
                 $this->assertCatalog($request, $availability);
-                $this->assertRouteTime($request, $route);
+                if ($action === 'rebook' && $transitionIntent !== null) {
+                    $this->assertRouteSlot($transitionIntent['slot'], $route);
+                } else {
+                    $this->assertRouteTime($request, $route);
+                }
                 $workSnapshotHash = $this->workSnapshotHash($request);
             } elseif ($action === 'confirm') {
                 $this->assertCurrentPlacement($request, $binding);
@@ -740,11 +806,21 @@ final class StoReservationOutbox
         try {
             $intent = self::decode($command->transition_intent);
             if ($intent !== null) {
-                $this->terminalActor($request, $command->action, $intent);
+                $actor = $this->terminalActor($request, $command->action, $intent);
+                if ($command->action === 'rebook'
+                    && app(RepairRequestService::class)->prepareRebookDecision(
+                        $request, UserDto::fromUserModel($actor), $intent['slot'], $intent['comment'],
+                    ) !== $intent) {
+                    return false;
+                }
             }
             if (in_array($command->action, ['hold', 'rebook'], true)) {
                 $this->assertCatalog($request, $payload['availability']);
-                $this->assertRouteTime($request, $payload['route']);
+                if ($command->action === 'rebook' && $intent !== null) {
+                    $this->assertRouteSlot($intent['slot'], $payload['route']);
+                } else {
+                    $this->assertRouteTime($request, $payload['route']);
+                }
                 if ($command->work_snapshot_hash !== $this->workSnapshotHash($request)) {
                     return false;
                 }
@@ -838,6 +914,15 @@ final class StoReservationOutbox
                             if ($saved->stage !== RepairStage::ManagerRouting
                                 || (int) $saved->assigned_station_id !== (int) $destination?->id) {
                                 $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
+                            }
+                        } elseif ($command->action === 'rebook') {
+                            $saved = $request->stage === RepairStage::StationApproval
+                                ? $service->stationDecision($actor, new StationDecisionDto(
+                                    $request->uuid, $request->revision, ApprovalDecision::Rescheduled, $intent['comment'], $intent['slot']))
+                                : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
+                                    $request->uuid, $request->revision, ApprovalDecision::Rescheduled, $intent['comment'], $intent['slot']));
+                            if ($saved->stage->value !== $intent['targetStage']) {
+                                $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
                             }
                         } else {
                             $saved = $command->action === 'release'
