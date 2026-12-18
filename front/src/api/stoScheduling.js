@@ -1,0 +1,76 @@
+// Time correction uses the exact server preview, not an arbitrary local slot.
+const VALID_KEY = /^[a-f0-9]{64}$/;
+const UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+const DAY_MS = 86400000;
+
+function validDate(value) {
+    return typeof value === "string" && UTC.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function planningInput(request, from, to, limit) {
+    if (!request?.id || !Number.isInteger(request.revision) || request.revision < 0
+        || ![2, 3].includes(request.stage) || request.stoTimeRebookMode !== "select") {
+        throw new Error("Выбор времени СТО недоступен. Обновите заявку.");
+    }
+    if (!validDate(from) || !validDate(to) || Date.parse(to) <= Date.parse(from)
+        || Date.parse(to) - Date.parse(from) > 31 * DAY_MS
+        || !Number.isInteger(limit) || limit < 1 || limit > 20) {
+        throw new Error("Укажите период в UTC не более 31 дня.");
+    }
+    return {revision: request.revision, from, to, limit};
+}
+
+// A request GET is the authority for stage, slot and status.
+// Missing mode/unknown mode must never silently become legacy.
+export function stoTimeRebookMode(request) {
+    if (request?.stoReservationTransition != null) return "blocked";
+    return ["legacy", "select"].includes(request?.stoTimeRebookMode)
+        ? request.stoTimeRebookMode : "blocked";
+}
+
+export function createStoSchedulingApi(http) {
+    const path = (id, suffix) => `/requests/${encodeURIComponent(id)}/${suffix}`;
+    return {
+        async previewStoTime(request, {from, to, limit = 10}) {
+            if (stoTimeRebookMode(request) !== "select") {
+                throw new Error("Выбор времени СТО недоступен. Обновите заявку.");
+            }
+            const planning = planningInput(request, from, to, limit);
+            const result = await http.request(path(request.id, "sto-availability"), {
+                method: "POST", body: planning,
+            });
+            if (result?.state !== "connected" || result.revision !== planning.revision
+                || result.advisory !== true || !Array.isArray(result.routes)
+                || result.routes.length > limit
+                || !Number.isInteger(result.utcOffset) || result.utcOffset < -720 || result.utcOffset > 840
+                || result.routes.some(route => !VALID_KEY.test(route?.selectionKey || "")
+                    || !validDate(route.start) || !validDate(route.end) || Date.parse(route.end) <= Date.parse(route.start))
+                || new Set(result.routes.map(route => route.selectionKey)).size !== result.routes.length) {
+                throw new Error("Доступность СТО изменилась. Обновите заявку.");
+            }
+            // Keep the exact horizon and revision; never pass peer identity or
+            // replacement metadata to the selection endpoint from the browser.
+            return {requestId: request.id, stage: request.stage, ...planning,
+                utcOffset: result.utcOffset, routes: result.routes.map(({selectionKey, start, end}) => ({selectionKey, start, end}))};
+        },
+
+        async selectStoTime(request, preview, selectionKey, comment = "") {
+            if (!preview || preview.requestId !== request?.id || preview.stage !== request.stage
+                || preview.revision !== request.revision || stoTimeRebookMode(request) !== "select"
+                || !VALID_KEY.test(selectionKey || "") || !preview.routes?.some(route => route.selectionKey === selectionKey)) {
+                throw new Error("Выбранное время устарело. Обновите доступность СТО.");
+            }
+            const planning = planningInput(request, preview.from, preview.to, preview.limit);
+            const result = await http.request(path(request.id, "sto-reservation"), {
+                method: "POST", body: {...planning, selectionKey, decision: "rescheduled", comment},
+            });
+            // HTTP 202 is a queued intent, not a finished decision. If the
+            // response is absent or invalid, refresh the request before any retry.
+            if (result?.state !== "pending" || result.revision !== request.revision + 1
+                || typeof result.commandId !== "string" || !result.commandId) {
+                throw new Error("Статус переноса не подтверждён. Обновите заявку перед повторной попыткой.");
+            }
+            return {state: "pending", revision: result.revision, commandId: result.commandId};
+        },
+    };
+}
