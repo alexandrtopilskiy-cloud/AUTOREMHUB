@@ -43,6 +43,7 @@ const WAREHOUSE_MENU = {
 };
 const WAREHOUSE_CATALOGS = ["parts", "partManufacturers", "suppliers"];
 import { createRequestStore } from "./stores/requestStore.js";
+import { stoReservationPendingMessage } from "./api/stoScheduling.js";
 import { marketplaceApi, restoreToken, clearToken } from "./api/marketplace.js";
 import { http } from "./api/client.js";
 import { workflow, statusClass } from "./data/workflow.js";
@@ -1663,8 +1664,10 @@ export default {
         },
         async save() {
             try {
-                await this.store.save(this.current.id);
-                this.notify("Сохранено");
+                const id = this.current.id;
+                await this.store.save(id);
+                this.notify(this.store.stoTimeFenced(id)
+                    ? stoReservationPendingMessage(this.store.get(id)) : "Сохранено");
             } catch (e) {
                 this.notify(e.message);
             }
@@ -1680,6 +1683,10 @@ export default {
 
             try {
                 await this.store.save(requestId);
+                if (this.store.stoTimeFenced(requestId)) {
+                    this.notify(stoReservationPendingMessage(this.store.get(requestId)));
+                    return;
+                }
                 this.notify("Сохранено");
                 this.removeTab(tabId);
             } catch (e) {
@@ -1709,7 +1716,9 @@ export default {
                 const result = await this.store.act(key, method, ...args);
                 // «Далее по маршруту», «Вернуть», «Согласовать» / «Не согласовано»:
                 // решение принято — ЗР закрывается у текущего пользователя.
-                if (CLOSING_ACTIONS.includes(method)) {
+                if (this.store.stoTimeFenced(key)) {
+                    this.notify(stoReservationPendingMessage(result));
+                } else if (CLOSING_ACTIONS.includes(method)) {
                     this.removeTab(tabId);
                     this.notify(`${result?.number || "Заявка"}: ${result?.statusLabel || "решение сохранено"}`);
                 }
@@ -2744,3 +2753,4 @@ export default {
 
     <div v-if="toast" class="toast" role="status">{{ toast }}</div>
 </template>
+

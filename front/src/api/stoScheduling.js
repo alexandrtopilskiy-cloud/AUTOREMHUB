@@ -46,6 +46,27 @@ export function stoTimeRebookMode(request) {
     return ['legacy', 'select'].includes(mode) ? mode : 'blocked';
 }
 
+// Any canonical reservation intent is unresolved until it disappears from a
+// fresh request resource, including a delivered effect awaiting local application.
+export function stoReservationStatus(request, submission) {
+    if (request?.stoReservationTransition != null) {
+        return request.stoReservationTransition.status || 'pending';
+    }
+    const state = request?.stage === 1 ? request.stoStageOneTiming?.state : null;
+    if (['pending', 'needs_review', 'confirmed'].includes(state)) {
+        return state === 'confirmed' ? 'needs_review' : state;
+    }
+    return submission?.status || '';
+}
+
+export function stoReservationPendingMessage(request) {
+    const intent = request?.stoReservationTransition;
+    if (intent?.kind === 'station_reassignment') return 'Ожидается освобождение резерва прежней СТО.';
+    if (intent?.action === 'confirm') return 'Ожидается подтверждение записи СТО.';
+    if (intent?.action === 'release') return 'Ожидается освобождение резерва СТО.';
+    return 'Перенос времени СТО обрабатывается.';
+}
+
 export function createStoSchedulingApi(http) {
     const path = (id, suffix) => `/requests/${encodeURIComponent(id)}/${suffix}`;
     return {
@@ -93,3 +114,4 @@ export function createStoSchedulingApi(http) {
         },
     };
 }
+

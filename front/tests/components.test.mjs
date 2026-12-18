@@ -1282,6 +1282,7 @@ test("Options API component rendering and interactive methods", async (context) 
                     current: { id: "request-1" },
                     store: {
                         save: async (id) => calls.push(["save", id]),
+                        stoTimeFenced: () => false,
                     },
                     notify: (message) => calls.push(["notify", message]),
                     removeTab: (id) => calls.push(["close", id]),
@@ -2151,6 +2152,41 @@ test("manager scheduling shows exact STO controls only for explicit select mode"
                 else assert.match(html,/Перенести резерв/);
             } else assert.doesNotMatch(html,/Найти свободное время/);
             if (state === "pending") assert.match(html,/Перенос времени СТО обрабатывается/);
+        }
+    } finally { await server.close(); }
+});
+
+
+test("ordinary reservation intents keep the request open with authoritative pending status", async () => {
+    const server = await createServer({
+        root, server: {middlewareMode: true, hmr: false, watch: null},
+        appType: "custom", optimizeDeps: {noDiscovery: true, include: []}, logLevel: "error",
+    });
+    try {
+        const {default: App} = await server.ssrLoadModule("/src/App.vue");
+        const {default: RepairEditor} = await server.ssrLoadModule("/src/features/requests/RepairEditor.vue");
+        for (const [stage, role, kind, action, method, message] of [
+            [1,"manager","station_reassignment","release","saveAndExit",/прежней СТО/],
+            [1,"manager","stage_transition","release","transition",/освобождение резерва СТО/],
+            [3,"customer","stage_transition","confirm","customerSlotDecision",/подтверждение записи СТО/],
+        ]) {
+            const row = {...request(),stage,stoReservationTransition:{kind,action,status:"pending",revision:1}};
+            const calls = [];
+            const vm = {activeId:"request:1",current:row,store:{
+                save:async()=>calls.push("save"),
+                get:()=>row, stoTimeFenced:()=>true, act:async()=>{calls.push("act");return row;},
+            },notify:message=>calls.push(message),removeTab:()=>calls.push("close"),
+            synchronizeRequestLocks:async()=>{}};
+            if (method === "saveAndExit") await App.methods.saveAndExit.call(vm);
+            else await App.methods.perform.call(vm,method);
+            assert.equal(calls.includes("close"),false);
+            assert.match(calls[1],message);
+            const html=await renderToString(createSSRApp(RepairEditor,{
+                request:row,user:{role},records:[],references,busy:false,perform:async()=>{},
+            }));
+            assert.match(html,message);
+            assert.match(html,/Обновить состояние/);
+            assert.doesNotMatch(html,/Изменения сохранены/);
         }
     } finally { await server.close(); }
 });
