@@ -1275,6 +1275,11 @@ export default {
             try {
                 if (saveChanges) {
                     await this.store.save(tab.recordId);
+                    if (this.store.stoTimeFenced(tab.recordId)) {
+                        this.notify(stoReservationPendingMessage(this.store.get(tab.recordId)));
+                        this.pendingCloseTabId = "";
+                        return;
+                    }
                 } else {
                     this.store.discard(tab.recordId);
                 }
@@ -2753,4 +2758,5 @@ export default {
 
     <div v-if="toast" class="toast" role="status">{{ toast }}</div>
 </template>
+
 
