@@ -268,7 +268,9 @@ export function createRequestStore(api) {
 
         stoTimeFenced(id) {
             return !!this.stoTimeSubmissions[id]
-                || this.get(id)?.stoReservationTransition?.kind === 'time_rebook';
+                || this.get(id)?.stoReservationTransition?.kind === 'time_rebook'
+                || (this.get(id)?.stage === 1 && (['pending', 'needs_review', 'confirmed'].includes(this.get(id)?.stoStageOneTiming?.state)
+                    || this.get(id)?.stoReservationTransition != null));
         },
 
         /**

@@ -88,6 +88,22 @@ final class RepairRequestResource extends JsonResource
             };
         }
 
+        // Stage 1 manager UI: show only sanitized local state, not the peer route or credentials.
+        $stageOneTiming = null;
+        if ($user->hasPlatformAccess() && $dto->role === UserRole::Manager
+            && $this->resource->stage === RepairStage::ManagerRouting
+            && in_array('requests.manage', $user->access_rights ?? [], true)
+            && in_array('slot', $permissions['editableFields'], true)) {
+            $snapshot = $reservationOutbox->statusSnapshot($this->resource);
+            $mode = match (true) {
+                $reservationTransition !== null || in_array($snapshot['state'], ['pending', 'needs_review', 'confirmed'], true) => 'blocked',
+                !$reservationOutbox->requiresDecisionRebook($this->resource) => 'legacy',
+                StoReservationOutbox::flowEnabled() && $station !== null => 'select',
+                default => 'blocked',
+            };
+            $stageOneTiming = ['mode' => $mode, 'state' => $snapshot['state']];
+        }
+
         $data = array_replace(
             array_fill_keys(Workflow::TEXT_FIELDS, ''),
             array_intersect_key($this->data ?? [], array_flip(Workflow::TEXT_FIELDS)),
@@ -107,6 +123,7 @@ final class RepairRequestResource extends JsonResource
             'stage'                  => $this->stage->value,
             'stoReservationTransition' => $reservationTransition,
             'stoTimeRebookMode'       => $timeRebookMode,
+            'stoStageOneTiming'       => $stageOneTiming,
             'createdAt'              => $this->created_at->toISOString(),
             'updatedAt'              => $this->updated_at->toISOString(),
             'estimateVersion'        => $this->estimate_version,

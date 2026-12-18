@@ -13,6 +13,8 @@ import AttachmentPanel from './AttachmentPanel.vue';
 import TransitionDialog from './TransitionDialog.vue';
 import StationDecisionDialog from './StationDecisionDialog.vue';
 import CustomerSlotDecisionDialog from './CustomerSlotDecisionDialog.vue';
+import StoTimeRoutePicker from './StoTimeRoutePicker.vue';
+import { stoTimeRebookMode } from '../../api/stoScheduling.js';
 import AcceptanceActPanel from './AcceptanceActPanel.vue';
 import WorkChangePanel from './WorkChangePanel.vue';
 import WorkLineDialog from './WorkLineDialog.vue';
@@ -129,8 +131,26 @@ watch(() => props.request.revision, () => { selectedWorkKeys.value = []; selecte
 );
 
 const transitionAction = ref('');
-const stoTimeStatus = computed(() => props.request.stoReservationTransition?.kind === 'time_rebook'
-  ? props.request.stoReservationTransition.status : props.stoTimeSubmission?.status || '');
+const stoTimeStatus = computed(() => {
+  const transition = props.request.stoReservationTransition;
+  if (transition?.kind === 'time_rebook' || (props.request.stage === 1 && transition)) return transition.status;
+  const state = props.request.stage === 1 ? props.request.stoStageOneTiming?.state : null;
+  if (['pending', 'needs_review', 'confirmed'].includes(state)) return state === 'confirmed' ? 'needs_review' : state;
+  return props.stoTimeSubmission?.status || '';
+});
+const stageOneManager = computed(() => props.user.role === 'manager' && props.request.stage === 1
+  && (props.request.stoStageOneTiming != null || props.request.permissions?.editableFields?.includes('slot')));
+const stageOneMode = computed(() => stageOneManager.value ? stoTimeRebookMode(props.request) : 'legacy');
+const stageOneChoice = ref(null);
+const stageOneNeedsHold = computed(() => stageOneManager.value && stageOneMode.value !== 'legacy'
+  && (stageOneMode.value !== 'select' || props.request.stoStageOneTiming?.state !== 'held'));
+async function submitStageOneTime() {
+  if (!stageOneChoice.value || props.dirty || props.busy || stageOneMode.value !== 'select' || !isAllowed('slot')) return;
+  const selected = stageOneChoice.value;
+  try { await props.perform('stoTimeRebook', selected.preview, selected.selectionKey, ''); }
+  catch { /* родитель отображает ошибку */ }
+  finally { stageOneChoice.value = null; }
+}
 const stoTimeFenced = computed(() => !!stoTimeStatus.value);
 async function refreshStoTime() {
   try { await props.perform('refreshStoTime'); } catch { /* родитель отображает ошибку */ }
@@ -1214,7 +1234,7 @@ onMounted(() => {
         <strong>Результат переноса неизвестен.</strong> Обновите заявку перед повторным выбором времени.
       </span>
       <span v-else>
-        <strong>Перенос времени СТО обрабатывается.</strong> Действующее время и этап сохраняются до подтверждения.
+        <strong>Перенос времени СТО обрабатывается.</strong> Этап заявки не меняется до подтверждения. Не отправляйте повторный запрос.
       </span>
       <button type="button" class="ghost-btn" :disabled="busy" @click="refreshStoTime">Обновить состояние</button>
     </div>
@@ -1363,7 +1383,7 @@ onMounted(() => {
         <ConfirmedDateTimeInput
           v-model="request.slot"
           title="Желаемая дата и время визита"
-          :disabled="!isAllowed('slot')"
+          :disabled="!isAllowed('slot') || stageOneMode !== 'legacy'"
           :min-time="VISIT_TIME_START"
           :max-time="VISIT_TIME_END"
           @confirm="touch"
@@ -1411,6 +1431,19 @@ onMounted(() => {
           </small>
         </div>
       </div>
+
+      <div v-if="stageOneManager && stageOneMode === 'select'" class="feature-card">
+        <h3>Свободное время СТО</h3>
+        <p v-if="request.stoStageOneTiming?.state === 'held'"><strong>Предварительный резерв подтверждён расписанием СТО.</strong> Для изменения выберите новый интервал.</p>
+        <p v-if="dirty">Сначала сохраните назначение СТО и изменения работ.</p>
+        <StoTimeRoutePicker v-model="stageOneChoice" :request="request" :busy="busy || dirty || !isAllowed('slot')" />
+        <button type="button" class="primary-btn" :disabled="busy || dirty || !stageOneChoice || !isAllowed('slot')" @click="submitStageOneTime">
+          {{ request.stoStageOneTiming?.state === 'held' ? 'Перенести резерв' : 'Зарезервировать время' }}
+        </button>
+      </div>
+      <p v-else-if="stageOneManager && stageOneMode === 'blocked' && !stoTimeFenced" role="status">
+        Выбор времени СТО недоступен. Назначьте и сохраните СТО или обновите заявку.
+      </p>
 
       <!-- Контактное лицо и водитель Заказчика -->
       <div class="form-grid contacts-row">
@@ -2063,6 +2096,7 @@ onMounted(() => {
         </strong>
         <strong v-else>{{ routeActionTitle }}</strong>
         <small v-if="dirty">Сначала сохраните внесённые изменения</small>
+        <small v-else-if="stageOneNeedsHold">Сначала получите подтверждённый предварительный резерв СТО.</small>
         <small v-else-if="advanceBlockedByWorkChange" class="error-message">
           {{ ADVANCE_BLOCKED_HINT }}
         </small>
@@ -2159,7 +2193,7 @@ onMounted(() => {
               ? routeActionTitle
               : 'Далее по маршруту'
           "
-          :disabled="busy || dirty || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
+          :disabled="busy || dirty || stageOneNeedsHold || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
           @click="openNext"
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>

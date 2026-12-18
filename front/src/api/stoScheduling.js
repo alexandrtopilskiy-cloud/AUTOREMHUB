@@ -7,9 +7,9 @@ function validDate(value) {
     return typeof value === "string" && UTC.test(value) && Number.isFinite(Date.parse(value));
 }
 
-function planningInput(request, from, to, limit) {
+function planningInput(request, from, to, limit, operations) {
     if (!request?.id || !Number.isInteger(request.revision) || request.revision < 0
-        || ![2, 3].includes(request.stage) || request.stoTimeRebookMode !== "select") {
+        || ![1, 2, 3].includes(request.stage) || stoTimeRebookMode(request) !== "select") {
         throw new Error("Выбор времени СТО недоступен. Обновите заявку.");
     }
     if (!validDate(from) || !validDate(to) || Date.parse(to) <= Date.parse(from)
@@ -17,25 +17,43 @@ function planningInput(request, from, to, limit) {
         || !Number.isInteger(limit) || limit < 1 || limit > 20) {
         throw new Error("Укажите период в UTC не более 31 дня.");
     }
-    return {revision: request.revision, from, to, limit};
+    const planning = {revision: request.revision, from, to, limit};
+    if (request.stage === 1 && request.stoStageOneTiming.state !== 'held') {
+        const lines = request.works || [];
+        if (!Array.isArray(operations) || !lines.length || lines.length > 50 || operations.length !== lines.length) {
+            throw new Error('Укажите длительность каждой сохранённой работы.');
+        }
+        const ids = new Set(lines.map(line => line.id));
+        if (ids.size !== lines.length || operations.some(op => !ids.has(op.operationId)
+            || !Number.isInteger(op.durationMinutes) || op.durationMinutes < 1 || op.durationMinutes > 1440
+            || !Array.isArray(op.dependsOn) || op.dependsOn.some(id => !ids.has(id) || id === op.operationId)
+            || new Set(op.dependsOn).size !== op.dependsOn.length)
+            || new Set(operations.map(op => op.operationId)).size !== lines.length) {
+            throw new Error('Проверьте длительности и зависимости сохранённых работ.');
+        }
+        // Copy only the exact planning contract; never send catalog or peer metadata.
+        planning.operations = operations.map(({operationId, durationMinutes, dependsOn}) => ({operationId, durationMinutes, dependsOn: [...dependsOn]}));
+    }
+    return planning;
 }
 
 // A request GET is the authority for stage, slot and status.
 // Missing mode/unknown mode must never silently become legacy.
 export function stoTimeRebookMode(request) {
     if (request?.stoReservationTransition != null) return "blocked";
-    return ["legacy", "select"].includes(request?.stoTimeRebookMode)
-        ? request.stoTimeRebookMode : "blocked";
+    const mode = request?.stage === 1 ? request.stoStageOneTiming?.mode : request?.stoTimeRebookMode;
+    if (request?.stage === 1 && !['none', 'released', 'held'].includes(request.stoStageOneTiming?.state)) return 'blocked';
+    return ['legacy', 'select'].includes(mode) ? mode : 'blocked';
 }
 
 export function createStoSchedulingApi(http) {
     const path = (id, suffix) => `/requests/${encodeURIComponent(id)}/${suffix}`;
     return {
-        async previewStoTime(request, {from, to, limit = 10}) {
+        async previewStoTime(request, {from, to, limit = 10, operations}) {
             if (stoTimeRebookMode(request) !== "select") {
                 throw new Error("Выбор времени СТО недоступен. Обновите заявку.");
             }
-            const planning = planningInput(request, from, to, limit);
+            const planning = planningInput(request, from, to, limit, operations);
             const result = await http.request(path(request.id, "sto-availability"), {
                 method: "POST", body: planning,
             });
@@ -60,9 +78,10 @@ export function createStoSchedulingApi(http) {
                 || !VALID_KEY.test(selectionKey || "") || !preview.routes?.some(route => route.selectionKey === selectionKey)) {
                 throw new Error("Выбранное время устарело. Обновите доступность СТО.");
             }
-            const planning = planningInput(request, preview.from, preview.to, preview.limit);
+            const planning = planningInput(request, preview.from, preview.to, preview.limit, preview.operations);
             const result = await http.request(path(request.id, "sto-reservation"), {
-                method: "POST", body: {...planning, selectionKey, decision: "rescheduled", comment},
+                method: "POST", body: {...planning, selectionKey,
+                    ...(request.stage === 1 ? {} : {decision: "rescheduled", comment})},
             });
             // HTTP 202 is a queued intent, not a finished decision. If the
             // response is absent or invalid, refresh the request before any retry.
