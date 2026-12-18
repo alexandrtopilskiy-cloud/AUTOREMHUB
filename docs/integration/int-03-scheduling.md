@@ -177,14 +177,33 @@ Companion STO.ARH #96. New authenticated `POST /api/requests/{uuid}/sto-availabi
 
 ## INT-03.8d4a — operator read-only review diagnostics
 
-- ARH #93 merged after CI #248 passed. New server-console-only `php artisan sto:review-reservations <tenant-id>` lists bounded `needs_review` journal metadata for the chosen tenant; `--command=<command-uuid>` reads STO status once using the original binding and active connection. The queue is local-only; the exact diagnostic performs GET only. No browser endpoint, new role, raw payload/route/receipt, peer ID or token in the output.
+- ARH #94 merged after CI #250 passed. New server-console-only `php artisan sto:review-reservations <tenant-id>` lists bounded `needs_review` journal metadata for the chosen tenant; `--command=<command-uuid>` reads STO status once using the original binding and active connection. The queue is local-only; the exact diagnostic performs GET only. No browser endpoint, new role, raw payload/route/receipt, peer ID or token in the output.
 - Compare complete normalized identity, revision, state and route against the immutable command (shared strict hash/contract validation with delivery). Return expected_effect, previous_effect (verified older effect), diverged, not_found, remote_unavailable, invalid_local, connection_unavailable or changed_during_check. Local send preconditions are advisory, not authority to repair. Do not write to the journal, release capacity, advance stage or retry remotely; keep needs_review fenced. Concurrent changes invalidate the diagnostic.
 - Operator procedure: list the tenant, select the exact command, inspect its classification, keep the fence on any mismatch/unknown; never manually reset the journal or use the delivery worker to force review. Next INT-03.8d4b: guarded apply for exact verified effect and local workflow continuation; separate safe handling of other classifications. Full PHP CI required; no PHP runtime locally. No production flags changed.
 
 
 ## INT-03.8d4b — explicit exact-effect local recovery
 
+- ARH #95 merged after successful CI #253 (CI #252 exposed the CLI argument collision and exhausted HTTP test mock; both fixed in `3d76354`).
 - Server-console-only: inspect with `sto:review-reservations <tenant> --command=<uuid>`, then `sto:recover-reservation <tenant> <uuid> <revision> --apply`. The latter performs a new authoritative GET, never a peer POST, and verifies the entire immutable effect and current ARH preconditions. No bulk operation, browser access, privilege expansion, new intent, or reset to pending.
 - A verified old HELD receipt or an already persisted exact receipt must support the binding; missing, different, stale, unavailable, or concurrently changed data remains fenced. A first hold may acknowledge an empty binding only. The original actor/decision is revalidated and the normal workflow completed using the same savepoint as delivery. If that still fails, preserve the receipt and needs_review; do not retry automatically. An older terminal journal entry without a saved decision cannot be applied through this command.
 - Success is local acknowledgement only; the server console emits a sanitized result and notice log. The command does not change switches or require enabling peer writes. Use only after inspection, on the proper tenant and revision. Other review classifications still require separate investigation; never manually clear the fence.
 - Regression tests cover explicit opt-in, scope/revision, one GET, repeat invocation, mismatch, missing state, concurrent change, unpersisted terminal receipt and recovery of a previously failed local decision. Full PHP CI required.
+
+
+## INT-03.8d4c — review triage and safe escalation
+
+After collecting a tenant-scoped queue, inspect exactly one command with `sto:review-reservations <tenant> --command=<uuid>`. The diagnostic remains GET-only and reports an advisory `operatorAction`, `localRecoveryCandidate`, and `remoteReplayAllowed: false`. An exact status effect alone is not proof of legal local recovery: the saved original intent, current source, verified binding/receipt and journal ordering must all support it. Even a candidate requires the separate explicit recovery command, a fresh GET and transactional checks.
+
+| Classification / situation | Operator action |
+| --- | --- |
+| expected_effect, candidate | Consider explicit exact local recovery on the listed revision; if local_transition_failed, investigate/fix the underlying local workflow, inspect again, then apply only if eligible. |
+| expected_effect, not a candidate | Investigate local source, original actor/decision, journal and binding; do not invent a decision or overwrite a revision. |
+| previous_effect | Verify the prior delivered command, its immutable hash/contract and exact normalized receipt. Investigate why the next intent did not complete; an older effect is not proof a timed-out command never committed. |
+| diverged | Compare the journals of both systems for the original connection and request. Preserve the fence, capacity and evidence; escalate for a new agreed reconciliation design if needed. |
+| not_found | Verify the original remote history and connection. Absence in a status response is not authority to recreate or release. |
+| remote_unavailable / connection_unavailable | Restore legitimate access to the original connection, then inspect again. Do not reconnect to another station to bypass the fence. |
+| invalid_local | Investigate the immutable command, receipt and source history; do not hand-edit journal rows. |
+| changed_during_check | Discard the diagnostic snapshot and inspect again. |
+
+This increment makes no peer writes, no automatic retry/release/reset, no new endpoint, migration, access rule or production flag. Delivery behavior is unchanged. Diagnostics do not replace operator authorization or paired acceptance. Actual compensating actions for divergent or absent effects require separately agreed evidence and a safe protocol; until then the command remains needs_review. Tests cover exact candidates, stale local source, missing decision, corrupted previous receipt, prior/missing/unavailable/divergent classifications and concurrent change. Next: automatic technological-rule configuration and paired end-to-end acceptance.

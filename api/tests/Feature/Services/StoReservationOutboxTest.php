@@ -1388,6 +1388,9 @@ final class StoReservationOutboxTest extends TestCase
         });
         $result = $this->outbox()->inspectReview($f['tenant']->id, $id);
         $this->assertSame('expected_effect', $result['classification']);
+        $this->assertTrue($result['localRecoveryCandidate']);
+        $this->assertSame('consider_exact_local_recovery', $result['operatorAction']);
+        $this->assertFalse($result['remoteReplayAllowed']);
         $this->assertSame('HELD', $result['observedState']);
         $this->assertSame(3, $result['observedRevision']);
         $this->assertTrue($result['localSendPreconditions']);
@@ -1419,6 +1422,9 @@ final class StoReservationOutboxTest extends TestCase
         $result = $this->outbox()->inspectReview($f['tenant']->id, $id);
         $this->assertSame(['POST', 'GET'], $methods);
         $this->assertSame('previous_effect', $result['classification']);
+        $this->assertSame('investigate_unapplied_intent', $result['operatorAction']);
+        $this->assertFalse($result['localRecoveryCandidate']);
+        $this->assertFalse($result['remoteReplayAllowed']);
         $this->assertSame('RELEASED', $result['expectedState']);
         $this->assertSame('HELD', $result['observedState']);
         $this->assertTrue($result['bindingMatchesObserved']);
@@ -1436,11 +1442,21 @@ final class StoReservationOutboxTest extends TestCase
             ->push(['error' => 'reservation_not_found'], 404)
             ->push(['error' => 'reservations_disabled'], 503);
         $before = $this->row($id);
-        $this->assertSame('diverged', $this->outbox()->inspectReview($f['tenant']->id, $id)['classification']);
-        $this->assertSame('not_found', $this->outbox()->inspectReview($f['tenant']->id, $id)['classification']);
+        $diverged = $this->outbox()->inspectReview($f['tenant']->id, $id);
+        $this->assertSame('diverged', $diverged['classification']);
+        $this->assertSame('compare_both_journals', $diverged['operatorAction']);
+        $missing = $this->outbox()->inspectReview($f['tenant']->id, $id);
+        $this->assertSame('not_found', $missing['classification']);
+        $this->assertSame('verify_remote_history', $missing['operatorAction']);
+        foreach ([$diverged, $missing] as $result) {
+            $this->assertFalse($result['remoteReplayAllowed']);
+            $this->assertFalse($result['localRecoveryCandidate']);
+        }
         $last = $this->outbox()->inspectReview($f['tenant']->id, $id);
         $this->assertSame('remote_unavailable', $last['classification']);
         $this->assertSame('reservations_disabled', $last['peerError']);
+        $this->assertSame('restore_peer_access_then_inspect', $last['operatorAction']);
+        $this->assertFalse($last['remoteReplayAllowed']);
         $this->assertEquals($before, $this->row($id));
         Http::assertSentCount(3);
         Http::assertNotSent(fn (ClientRequest $request) => $request->method() !== 'GET');
@@ -1473,6 +1489,8 @@ final class StoReservationOutboxTest extends TestCase
         });
         $result = $this->outbox()->inspectReview($f['tenant']->id, $id);
         $this->assertSame('changed_during_check', $result['classification']);
+        $this->assertSame('inspect_again', $result['operatorAction']);
+        $this->assertFalse($result['localRecoveryCandidate']);
         $this->assertSame('needs_review', $this->row($id)->status);
         $this->assertNull($this->binding($f)->remote_reservation_id);
     }
@@ -1486,12 +1504,79 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame('local_transition_failed', $row->last_error_code);
         $result = $this->outbox()->inspectReview($f['tenant']->id, $row->command_id);
         $this->assertSame('expected_effect', $result['classification']);
+        $this->assertSame('repair_local_workflow_then_inspect', $result['operatorAction']);
+        $this->assertTrue($result['localRecoveryCandidate']);
+        $this->assertFalse($result['remoteReplayAllowed']);
         $this->assertTrue($result['bindingMatchesObserved']);
         $this->assertSame('RELEASED', $result['observedState']);
         $this->assertSame('needs_review', $this->row($row->command_id)->status);
         $this->assertSame(1, $f['repair']->refresh()->stage->value);
         $this->assertCount(1, $f['attempts']->terminal);
         $this->assertSame(1, $f['attempts']->status);
+    }
+
+
+    public function test_review_does_not_trust_previous_binding_without_matching_delivered_receipt(): void
+    {
+        $f = $this->fixture();
+        $hold = $this->enqueue($f);
+        Http::fake(fn () => Http::response($f['receipt']));
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $id = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->markReview($id);
+        $before = $this->row($id);
+        DB::table('sto_reservation_outbox')->where('command_id', $hold)->update([
+            'receipt' => json_encode(array_replace($f['receipt'], ['revision' => 2]), JSON_THROW_ON_ERROR),
+        ]);
+        $result = $this->outbox()->inspectReview($f['tenant']->id, $id);
+        $this->assertSame('diverged', $result['classification']);
+        $this->assertTrue($result['bindingMatchesObserved']);
+        $this->assertSame('compare_both_journals', $result['operatorAction']);
+        $this->assertFalse($result['remoteReplayAllowed']);
+        $this->assertEquals($before, $this->row($id));
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        Http::assertSentCount(2);
+    }
+
+    public function test_review_exact_effect_with_stale_local_source_is_not_recovery_candidate(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $this->markReview($id);
+        $before = $this->row($id);
+        $f['repair']->forceFill(['revision' => 4])->save();
+        Http::fake(fn () => Http::response($f['receipt']));
+        $result = $this->outbox()->inspectReview($f['tenant']->id, $id);
+        $this->assertSame('expected_effect', $result['classification']);
+        $this->assertFalse($result['localRecoveryCandidate']);
+        $this->assertSame('investigate_local_preconditions', $result['operatorAction']);
+        $this->assertFalse($result['remoteReplayAllowed']);
+        $this->assertEquals($before, $this->row($id));
+        $this->assertNull($this->binding($f)->remote_reservation_id);
+        Http::assertSentCount(1);
+        Http::assertNotSent(fn (ClientRequest $request) => $request->method() !== 'GET');
+    }
+
+    public function test_review_exact_terminal_effect_without_saved_decision_is_not_recovery_candidate(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $receipt = array_replace($f['receipt'], ['revision' => 4, 'state' => 'RELEASED']);
+        Http::fake(fn (ClientRequest $request) => Http::response($request->method() === 'GET' ? $receipt : $f['receipt']));
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['revision' => 4])->save();
+        $id = $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'release');
+        $this->markReview($id);
+        $before = $this->row($id);
+        $result = $this->outbox()->inspectReview($f['tenant']->id, $id);
+        $this->assertSame('expected_effect', $result['classification']);
+        $this->assertFalse($result['localRecoveryCandidate']);
+        $this->assertSame('investigate_local_preconditions', $result['operatorAction']);
+        $this->assertFalse($result['remoteReplayAllowed']);
+        $this->assertEquals($before, $this->row($id));
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        Http::assertSentCount(2);
     }
 
     public function test_recover_exact_hold_once_and_only_with_explicit_tenant_revision_and_apply(): void

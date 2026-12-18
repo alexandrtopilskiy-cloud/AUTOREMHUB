@@ -1147,13 +1147,63 @@ final class StoReservationOutbox
         return $result + ['classification' => $classification];
     }
 
+    /** A previous effect is evidence only when the immutable prior command
+     * AND its normalized delivered receipt match the observed binding.
+     * This stricter console check does not change delivery/retry policy. */
+    private function verifiedPreviousReviewEffect(object $binding, object $command, array $observed, bool $matchesBinding): bool
+    {
+        if ($observed['revision'] >= (int) $command->revision) {
+            return false;
+        }
+        $priorBinding = $matchesBinding ? $binding : null;
+        if (!$priorBinding && $this->isPreviousReleasedEffect($binding, $command, $observed)) {
+            $priorBinding = DB::table(self::BINDINGS)->where('repair_request_id', $binding->repair_request_id)
+                ->where('tenant_id', $binding->tenant_id)->where('connection_id', $binding->connection_id)
+                ->where('remote_reservation_id', $observed['reservationId'])->where('remote_state', 'RELEASED')
+                ->where('remote_revision', $observed['revision'])->first();
+        }
+        if (!$priorBinding) {
+            return false;
+        }
+        $prior = DB::table(self::COMMANDS)->where('binding_id', $priorBinding->id)
+            ->where('revision', $observed['revision'])->where('status', 'delivered')->first();
+        if (!$prior || !in_array($prior->resolution, ['command', 'status'], true)) {
+            return false;
+        }
+        [, , $expected] = $this->savedExpectation($prior, $priorBinding);
+        return self::matches($observed, $expected) && self::decode($prior->receipt) === $observed;
+    }
+
+    /** Advisory only: never turns a status observation into replay authority. */
+    public function inspectReview(int $tenantId, string $commandId): ?array
+    {
+        $result = $this->inspectReviewSnapshot($tenantId, $commandId);
+        if ($result === null) {
+            return null;
+        }
+        $action = match ($result['classification']) {
+            'expected_effect' => !($result['localRecoveryCandidate'] ?? false)
+                ? 'investigate_local_preconditions'
+                : (($result['error'] ?? null) === 'local_transition_failed'
+                    ? 'repair_local_workflow_then_inspect' : 'consider_exact_local_recovery'),
+            'previous_effect' => 'investigate_unapplied_intent',
+            'diverged' => 'compare_both_journals',
+            'not_found' => 'verify_remote_history',
+            'remote_unavailable' => 'restore_peer_access_then_inspect',
+            'connection_unavailable' => 'verify_original_connection',
+            'changed_during_check' => 'inspect_again',
+            default => 'investigate_local_journal',
+        };
+        return $result + ['localRecoveryCandidate' => false, 'operatorAction' => $action, 'remoteReplayAllowed' => false];
+    }
+
     /**
      * Read-only console diagnostic, not authorization to apply/retry. Compare
      * the complete normalized remote effect to the exact saved command or
      * the previously verified binding. No database lock spans the peer GET.
      * Raw payloads, actor/comment, route, credentials and peer IDs are omitted.
      */
-    public function inspectReview(int $tenantId, string $commandId): ?array
+    private function inspectReviewSnapshot(int $tenantId, string $commandId): ?array
     {
         $command = $this->reviewQuery($tenantId)->where('c.command_id', $commandId)->first(['c.*']);
         if (!$command) {
@@ -1200,12 +1250,10 @@ final class StoReservationOutbox
                 && $binding->remote_revision !== null && (int) $binding->remote_revision === $observed['revision']
                 && $binding->remote_state === $observed['state'] && self::decode($binding->remote_route) === $observed['route'];
             $result['bindingMatchesObserved'] = $matchesBinding;
-            $verifiedPrevious = $matchesBinding && $observed['revision'] < (int) $command->revision
-                && DB::table(self::COMMANDS)->where('binding_id', $binding->id)->where('revision', $observed['revision'])
-                    ->where('status', 'delivered')->exists();
             $result['classification'] = self::matches($observed, $expected)
                 ? 'expected_effect'
-                : (($verifiedPrevious || $this->isPreviousReleasedEffect($binding, $command, $observed)) ? 'previous_effect' : 'diverged');
+                : ($this->verifiedPreviousReviewEffect($binding, $command, $observed, $matchesBinding)
+                    ? 'previous_effect' : 'diverged');
         } catch (StoReservationException $error) {
             $result['classification'] = $error->kind === 'not_found' ? 'not_found' : 'remote_unavailable';
             $result['peerError'] = self::reviewCode($error->reason);
@@ -1228,6 +1276,24 @@ final class StoReservationOutbox
             || $afterRequest?->assigned_station_id !== $request?->assigned_station_id
             || $this->fresh($afterRequest, $binding, $command, $payload) !== $result['localSendPreconditions']) {
             $result['classification'] = 'changed_during_check';
+        }
+        // Diagnostic does not lock or authorize apply. Check the same local
+        // prerequisites as recovery, so an exact peer effect is not presented
+        // as a candidate when its saved decision/history cannot be consumed.
+        $result['localRecoveryCandidate'] = false;
+        if ($result['classification'] === 'expected_effect' && $result['localSendPreconditions']) {
+            try {
+                $savedIntent = $command->transition_intent !== null
+                    || ($command->action === 'hold' || ($command->action === 'rebook' && (int) $command->source_stage === 1));
+                $result['localRecoveryCandidate'] = $savedIntent && $afterRequest !== null
+                    && $this->binding($afterRequest)?->id === $binding->id
+                    && !DB::table(self::COMMANDS)->where('repair_request_id', $afterRequest->id)
+                        ->where('command_id', '<>', $command->command_id)
+                        ->where(fn ($query) => $query->where('status', '<>', 'delivered')->orWhere('revision', '>=', $command->revision))->exists()
+                    && $this->recoverableBinding($binding, $command, $observed);
+            } catch (\Throwable) {
+                // Refuse to recommend apply if local evidence is invalid.
+            }
         }
         return $result;
     }
