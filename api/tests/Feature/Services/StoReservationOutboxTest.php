@@ -1501,13 +1501,13 @@ final class StoReservationOutboxTest extends TestCase
         $id = $this->enqueue($f);
         $this->markReview($id);
         Http::fake(fn () => Http::response($f['receipt']));
-        $this->artisan('sto:recover-reservation', ['tenant' => $f['tenant']->id, 'command' => $id, 'revision' => 3])
+        $this->artisan('sto:recover-reservation', ['tenant' => $f['tenant']->id, 'command_uuid' => $id, 'revision' => 3])
             ->assertExitCode(2);
         $this->assertSame('not_found', $this->outbox()->recoverExactReview($g['tenant']->id, $id, 3)['classification']);
         $this->assertSame('revision_changed', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 2)['classification']);
         Http::assertNothingSent();
         $this->artisan('sto:recover-reservation', [
-            'tenant' => $f['tenant']->id, 'command' => $id, 'revision' => 3, '--apply' => true,
+            'tenant' => $f['tenant']->id, 'command_uuid' => $id, 'revision' => 3, '--apply' => true,
         ])->assertExitCode(0);
         $this->assertSame('delivered', $this->row($id)->status);
         $this->assertSame('status', $this->row($id)->resolution);
@@ -1524,15 +1524,24 @@ final class StoReservationOutboxTest extends TestCase
         $id = $this->enqueue($f);
         $this->markReview($id);
         $before = $this->row($id);
-        Http::fakeSequence()->push(array_replace($f['receipt'], ['revision' => 9]))
-            ->push(['error' => 'reservation_not_found'], 404);
-        $this->assertSame('remote_mismatch', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
-        $this->assertSame('remote_not_found', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
-        Http::fake(function () use ($f) {
+        $calls = 0;
+        Http::fake(function (ClientRequest $request) use ($f, &$calls) {
+            ++$calls;
+            if ($calls === 1) {
+                return Http::response(array_replace($f['receipt'], ['revision' => 9]));
+            }
+            if ($calls === 2) {
+                return Http::response(['error' => 'reservation_not_found'], 404);
+            }
             $f['repair']->forceFill(['revision' => 4])->save();
             return Http::response($f['receipt']);
         });
+        $this->assertSame('remote_mismatch', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        $this->assertSame('remote_not_found', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
         $this->assertSame('changed_during_check', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        $this->assertSame(3, $calls);
+        Http::assertSentCount(3);
+        $this->assertSame(4, $f['repair']->refresh()->revision);
         $this->assertEquals($before, $this->row($id));
         $this->assertNull($this->binding($f)->remote_reservation_id);
         Http::assertNotSent(fn (ClientRequest $request) => $request->method() !== 'GET');
