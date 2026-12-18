@@ -1494,5 +1494,110 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(1, $f['attempts']->status);
     }
 
-}
+    public function test_recover_exact_hold_once_and_only_with_explicit_tenant_revision_and_apply(): void
+    {
+        $f = $this->fixture();
+        $g = $this->fixture();
+        $id = $this->enqueue($f);
+        $this->markReview($id);
+        Http::fake(fn () => Http::response($f['receipt']));
+        $this->artisan('sto:recover-reservation', ['tenant' => $f['tenant']->id, 'command_uuid' => $id, 'revision' => 3])
+            ->assertExitCode(2);
+        $this->assertSame('not_found', $this->outbox()->recoverExactReview($g['tenant']->id, $id, 3)['classification']);
+        $this->assertSame('revision_changed', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 2)['classification']);
+        Http::assertNothingSent();
+        $this->artisan('sto:recover-reservation', [
+            'tenant' => $f['tenant']->id, 'command_uuid' => $id, 'revision' => 3, '--apply' => true,
+        ])->assertExitCode(0);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame('status', $this->row($id)->resolution);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+        $this->assertSame('not_found', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        Http::assertSentCount(1);
+        Http::assertNotSent(fn (ClientRequest $request) => $request->method() !== 'GET');
+    }
 
+    public function test_recovery_refuses_mismatch_missing_and_concurrent_local_change(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $this->markReview($id);
+        $before = $this->row($id);
+        $calls = 0;
+        Http::fake(function (ClientRequest $request) use ($f, &$calls) {
+            ++$calls;
+            if ($calls === 1) {
+                return Http::response(array_replace($f['receipt'], ['revision' => 9]));
+            }
+            if ($calls === 2) {
+                return Http::response(['error' => 'reservation_not_found'], 404);
+            }
+            $f['repair']->forceFill(['revision' => 4])->save();
+            return Http::response($f['receipt']);
+        });
+        $this->assertSame('remote_mismatch', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        $this->assertSame('remote_not_found', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        $this->assertSame('changed_during_check', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        $this->assertSame(3, $calls);
+        Http::assertSentCount(3);
+        $this->assertSame(4, $f['repair']->refresh()->revision);
+        $this->assertEquals($before, $this->row($id));
+        $this->assertNull($this->binding($f)->remote_reservation_id);
+        Http::assertNotSent(fn (ClientRequest $request) => $request->method() !== 'GET');
+    }
+
+    public function test_recovery_finishes_saved_terminal_intent_from_exact_get_without_remote_replay(): void
+    {
+        $f = $this->terminalFixture('release');
+        $this->requestTerminalDecision($f, 'release');
+        $id = $this->terminalRow($f)->command_id;
+        $this->markReview($id);
+        $this->assertSame('recovered', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 4)['classification']);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame('RELEASED', $this->binding($f)->remote_state);
+        $this->assertSame(0, $f['repair']->refresh()->stage->value);
+        $this->assertSame(5, $f['repair']->revision);
+        $this->assertCount(0, $f['attempts']->terminal);
+        $this->assertSame(1, $f['attempts']->status);
+    }
+
+    public function test_recovery_reuses_persisted_receipt_and_keeps_fence_until_local_workflow_is_repaired(): void
+    {
+        $f = $this->terminalFixture('release', localFailure: true);
+        $this->requestTerminalDecision($f, 'release');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $id = $this->terminalRow($f)->command_id;
+        $this->assertSame('local_transition_failed', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 4)['classification']);
+        $this->assertSame('needs_review', $this->row($id)->status);
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+        RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => 1,
+            'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        $this->assertSame('recovered', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 4)['classification']);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame(0, $f['repair']->refresh()->stage->value);
+        $this->assertCount(1, $f['attempts']->terminal);
+        $this->assertSame(2, $f['attempts']->status);
+    }
+
+
+    public function test_recovery_refuses_tampered_intent_and_inactive_connection(): void
+    {
+        $f = $this->fixture();
+        $id = $this->enqueue($f);
+        $this->markReview($id);
+        Http::fake();
+        $hash = $this->row($id)->intent_hash;
+        DB::table('sto_reservation_outbox')->where('command_id', $id)->update(['intent_hash' => str_repeat('0', 64)]);
+        $this->assertSame('invalid_local', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        DB::table('sto_reservation_outbox')->where('command_id', $id)->update(['intent_hash' => $hash]);
+        $f['connection']->forceFill(['active' => false, 'revoked_at' => now()])->save();
+        $this->assertSame('stale_local_request', $this->outbox()->recoverExactReview($f['tenant']->id, $id, 3)['classification']);
+        $this->assertSame('needs_review', $this->row($id)->status);
+        Http::assertNothingSent();
+    }
+
+
+}

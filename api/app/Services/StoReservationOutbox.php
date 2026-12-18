@@ -897,55 +897,59 @@ final class StoReservationOutbox
                 'lease_token' => null, 'lease_until' => null, 'next_attempt_at' => null, 'updated_at' => now(),
             ]);
             if ($fresh && $command->transition_intent !== null) {
-                try {
-                    // Nested savepoint: if normal workflow validation fails,
-                    // retain the remote receipt, but roll back every local
-                    // stage/approval/event side effect.
-                    DB::transaction(function () use ($request, $command): void {
-                        $intent = self::decode($command->transition_intent);
-                        $actor = $this->terminalActor($request, $command->action, $intent);
-                        $service = app(RepairRequestService::class);
-                        if (self::isReassignment($intent)) {
-                            $destination = $this->reassignmentTarget($request, $intent['stationId']);
-                            $saved = $service->update($actor, new UpdateRepairRequestDto(
-                                $request->uuid, $request->revision, ['stationId' => $intent['stationId']],
-                                stationId: $intent['stationId'],
-                            ));
-                            if ($saved->stage !== RepairStage::ManagerRouting
-                                || (int) $saved->assigned_station_id !== (int) $destination?->id) {
-                                $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
-                            }
-                        } elseif ($command->action === 'rebook') {
-                            $saved = $request->stage === RepairStage::StationApproval
-                                ? $service->stationDecision($actor, new StationDecisionDto(
-                                    $request->uuid, $request->revision, ApprovalDecision::Rescheduled, $intent['comment'], $intent['slot']))
-                                : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
-                                    $request->uuid, $request->revision, ApprovalDecision::Rescheduled, $intent['comment'], $intent['slot']));
-                            if ($saved->stage->value !== $intent['targetStage']) {
-                                $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
-                            }
-                        } else {
-                            $saved = $command->action === 'release'
-                                ? $service->transition($actor, new TransitionDto(
-                                    $request->uuid, $request->revision, TransitionAction::Return, $intent['comment']))
-                                : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
-                                    $request->uuid, $request->revision, ApprovalDecision::Accepted, $intent['comment']));
-                            $target = $command->action === 'release' ? RepairStage::Draft : RepairStage::WaitingVehicle;
-                            if ($saved->stage !== $target) {
-                                $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
-                            }
-                        }
-                    });
-                } catch (\Throwable) {
-                    DB::table(self::COMMANDS)->where('command_id', $command->command_id)->update([
-                        'status' => 'needs_review', 'last_error_code' => 'local_transition_failed',
-                        'delivered_at' => null, 'updated_at' => now(),
-                    ]);
-                }
+                $this->finishVerifiedIntent($request, $command);
             }
         });
     }
 
+    private function finishVerifiedIntent(RepairRequest $request, object $command): void
+    {
+        try {
+            // Nested savepoint: if normal workflow validation fails,
+            // retain the remote receipt, but roll back every local
+            // stage/approval/event side effect.
+            DB::transaction(function () use ($request, $command): void {
+                $intent = self::decode($command->transition_intent);
+                $actor = $this->terminalActor($request, $command->action, $intent);
+                $service = app(RepairRequestService::class);
+                if (self::isReassignment($intent)) {
+                    $destination = $this->reassignmentTarget($request, $intent['stationId']);
+                    $saved = $service->update($actor, new UpdateRepairRequestDto(
+                        $request->uuid, $request->revision, ['stationId' => $intent['stationId']],
+                        stationId: $intent['stationId'],
+                    ));
+                    if ($saved->stage !== RepairStage::ManagerRouting
+                        || (int) $saved->assigned_station_id !== (int) $destination?->id) {
+                        $this->conflict('STO_REASSIGNMENT_TARGET_CHANGED');
+                    }
+                } elseif ($command->action === 'rebook') {
+                    $saved = $request->stage === RepairStage::StationApproval
+                        ? $service->stationDecision($actor, new StationDecisionDto(
+                            $request->uuid, $request->revision, ApprovalDecision::Rescheduled, $intent['comment'], $intent['slot']))
+                        : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
+                            $request->uuid, $request->revision, ApprovalDecision::Rescheduled, $intent['comment'], $intent['slot']));
+                    if ($saved->stage->value !== $intent['targetStage']) {
+                        $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+                    }
+                } else {
+                    $saved = $command->action === 'release'
+                        ? $service->transition($actor, new TransitionDto(
+                            $request->uuid, $request->revision, TransitionAction::Return, $intent['comment']))
+                        : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
+                            $request->uuid, $request->revision, ApprovalDecision::Accepted, $intent['comment']));
+                    $target = $command->action === 'release' ? RepairStage::Draft : RepairStage::WaitingVehicle;
+                    if ($saved->stage !== $target) {
+                        $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+                    }
+                }
+            });
+        } catch (\Throwable) {
+            DB::table(self::COMMANDS)->where('command_id', $command->command_id)->update([
+                'status' => 'needs_review', 'last_error_code' => 'local_transition_failed',
+                'delivered_at' => null, 'updated_at' => now(),
+            ]);
+        }
+    }
 
     /**
      * A new hold's request-ID lookup may return the old released cycle if a
@@ -1017,6 +1021,130 @@ final class StoReservationOutbox
             throw new InvalidArgumentException('Invalid saved STO reservation command.');
         }
         return [$payload, $route, $expected];
+    }
+
+    /** An explicit console repair can acknowledge an exact effect, never
+     * replay the remote command. Require the previous binding to be verified
+     * or the exact current receipt to have already been persisted. */
+    private function recoverableBinding(object $binding, object $command, array $receipt): bool
+    {
+        if (DB::table(self::BINDINGS)->where('connection_id', $binding->connection_id)
+            ->where('remote_reservation_id', $receipt['reservationId'])->where('id', '<>', $binding->id)->exists()) {
+            return false;
+        }
+        if ($binding->remote_revision !== null && (int) $binding->remote_revision === $receipt['revision']) {
+            return $binding->remote_reservation_id === $receipt['reservationId']
+                && $binding->remote_state === $receipt['state'] && self::decode($binding->remote_route) === $receipt['route']
+                && in_array($command->resolution, ['command', 'status'], true)
+                && self::decode($command->receipt) === $receipt;
+        }
+        if ($command->action === 'hold') {
+            return $binding->remote_reservation_id === null && $binding->remote_revision === null
+                && $binding->remote_state === null && $binding->remote_route === null;
+        }
+        if ($binding->remote_state !== 'HELD' || $binding->remote_reservation_id !== $receipt['reservationId']
+            || $binding->remote_revision === null || (int) $binding->remote_revision >= $receipt['revision']) {
+            return false;
+        }
+        $previous = DB::table(self::COMMANDS)->where('binding_id', $binding->id)
+            ->where('revision', $binding->remote_revision)->whereIn('action', ['hold', 'rebook'])
+            ->where('status', 'delivered')->first();
+        if (!$previous) {
+            return false;
+        }
+        [, , $expected] = $this->savedExpectation($previous, $binding);
+        $prior = [
+            'version' => 1, 'connectionId' => $binding->connection_id, 'requestId' => $binding->request_uuid,
+            'reservationId' => $binding->remote_reservation_id, 'revision' => (int) $binding->remote_revision,
+            'state' => $binding->remote_state, 'route' => self::decode($binding->remote_route),
+        ];
+        return self::matches($prior, $expected) && self::decode($previous->receipt) === $prior
+            && (!in_array($command->action, ['confirm', 'release'], true)
+                || self::decode($command->current_route) === $prior['route']);
+    }
+
+    /** Console only. No peer mutation, no new command or invented decision.
+     * Do not hold database locks during HTTP. Revalidate under the ordinary
+     * request lock before consuming the exact verified effect. */
+    public function recoverExactReview(int $tenantId, string $commandId, int $revision): array
+    {
+        $result = ['commandId' => $commandId, 'revision' => $revision];
+        $command = $this->reviewQuery($tenantId)->where('c.command_id', $commandId)->first(['c.*']);
+        if (!$command) {
+            return $result + ['classification' => 'not_found'];
+        }
+        if ((int) $command->revision !== $revision) {
+            return $result + ['classification' => 'revision_changed'];
+        }
+        $binding = DB::table(self::BINDINGS)->where('id', $command->binding_id)->where('tenant_id', $tenantId)->first();
+        try {
+            if (!$binding || ($command->transition_intent === null
+                && (in_array($command->action, ['release', 'confirm'], true)
+                    || ($command->action === 'rebook' && (int) $command->source_stage !== 1)))) {
+                return $result + ['classification' => 'invalid_local'];
+            }
+            [$payload, , $expected] = $this->savedExpectation($command, $binding);
+            $request = RepairRequest::query()->whereKey($binding->repair_request_id)->where('tenant_id', $tenantId)->first();
+            if (!$this->fresh($request, $binding, $command, $payload)) {
+                return $result + ['classification' => 'stale_local_request'];
+            }
+            $connection = $this->currentConnection($request);
+            $token = $connection?->outgoing_token;
+            StoReservationContract::assertToken($token);
+        } catch (\Throwable) {
+            return $result + ['classification' => 'invalid_local'];
+        }
+        try {
+            $receipt = $this->client->reservationStatus($token, $binding->connection_id, $binding->request_uuid, $command->reservation_id);
+        } catch (StoReservationException $error) {
+            return $result + ['classification' => $error->kind === 'not_found' ? 'remote_not_found' : 'remote_unavailable'];
+        }
+        if (!self::matches($receipt, $expected)) {
+            return $result + ['classification' => 'remote_mismatch'];
+        }
+        $classification = DB::transaction(function () use ($tenantId, $command, $binding, $payload, $receipt, $connection, $token): string {
+            $request = RepairRequest::query()->whereKey($binding->repair_request_id)->where('tenant_id', $tenantId)
+                ->lock(RepairRequest::ROW_LOCK)->first();
+            $current = DB::table(self::BINDINGS)->where('id', $binding->id)->lockForUpdate()->first();
+            $journal = DB::table(self::COMMANDS)->where('command_id', $command->command_id)->lockForUpdate()->first();
+            if (!$request || $current != $binding || $journal != $command
+                || $this->binding($request, true)?->id !== $binding->id
+                || !$this->fresh($request, $binding, $command, $payload)
+                || DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
+                    ->where('command_id', '<>', $command->command_id)
+                    ->where(fn ($query) => $query->where('status', '<>', 'delivered')->orWhere('revision', '>=', $command->revision))->exists()) {
+                return 'changed_during_check';
+            }
+            $active = StoIntegration::query()->whereKey($connection->getKey())->where('tenant_id', $tenantId)
+                ->where('active', true)->whereNull('revoked_at')->whereNull('cancelling_at')->lockForUpdate()->first();
+            if (!$active || $active->connection_id !== $binding->connection_id
+                || $active->organization_id !== $connection->organization_id || $active->outgoing_token !== $token
+                || $active->getRawOriginal('updated_at') !== $connection->getRawOriginal('updated_at')) {
+                return 'changed_during_check';
+            }
+            try {
+                if (!$this->recoverableBinding($binding, $command, $receipt)) {
+                    return 'invalid_local';
+                }
+            } catch (\Throwable) {
+                return 'invalid_local';
+            }
+            DB::table(self::BINDINGS)->where('id', $binding->id)->update([
+                'remote_reservation_id' => $receipt['reservationId'], 'remote_state' => $receipt['state'],
+                'remote_revision' => $receipt['revision'], 'remote_route' => self::encode($receipt['route']), 'updated_at' => now(),
+            ]);
+            DB::table(self::COMMANDS)->where('command_id', $command->command_id)->update([
+                'status' => 'delivered', 'resolution' => 'status', 'receipt' => self::encode($receipt),
+                'delivered_at' => now(), 'last_error_code' => null, 'lease_token' => null,
+                'lease_until' => null, 'next_attempt_at' => null, 'updated_at' => now(),
+            ]);
+            if ($command->transition_intent !== null) {
+                $this->finishVerifiedIntent($request, $command);
+            }
+            return DB::table(self::COMMANDS)->where('command_id', $command->command_id)->value('status') === 'delivered'
+                ? 'recovered' : 'local_transition_failed';
+        });
+        return $result + ['classification' => $classification];
     }
 
     /**
@@ -1204,4 +1332,3 @@ final class StoReservationOutbox
         return $count;
     }
 }
-
