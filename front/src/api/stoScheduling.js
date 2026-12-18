@@ -23,6 +23,7 @@ function planningInput(request, from, to, limit, operations) {
         if (!Array.isArray(operations) || !lines.length || lines.length > 50 || operations.length !== lines.length) {
             throw new Error('Укажите длительность каждой сохранённой работы.');
         }
+        const configured = request.stoStageOneTiming.planningMode === 'configured';
         const ids = new Set(lines.map(line => line.id));
         if (ids.size !== lines.length || operations.some(op => !ids.has(op.operationId)
             || !Number.isInteger(op.durationMinutes) || op.durationMinutes < 1 || op.durationMinutes > 1440
@@ -32,7 +33,7 @@ function planningInput(request, from, to, limit, operations) {
             throw new Error('Проверьте длительности и зависимости сохранённых работ.');
         }
         // Copy only the exact planning contract; never send catalog or peer metadata.
-        planning.operations = operations.map(({operationId, durationMinutes, dependsOn}) => ({operationId, durationMinutes, dependsOn: [...dependsOn]}));
+        planning.operations = operations.map(({operationId, durationMinutes, dependsOn}) => ({operationId, durationMinutes, dependsOn: configured ? [] : [...dependsOn]}));
     }
     return planning;
 }

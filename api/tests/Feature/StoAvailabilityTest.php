@@ -427,6 +427,9 @@ final class StoAvailabilityTest extends TestCase
         $key = $this->option($f);
         $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])->assertStatus(202);
         $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        // A later configuration change must not rewrite a live hold.
+        config(['sto_integration.technology_rules_json' => json_encode(
+            (object) [$f['tenant']->id => (object) []], JSON_THROW_ON_ERROR)]);
         $f['payload']['revision'] = 4;
         $key = $this->option($f);
         $next = $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])
@@ -619,4 +622,84 @@ final class StoAvailabilityTest extends TestCase
         $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->count());
         Http::assertSentCount(4);
     }
+    public function test_configured_technology_rules_derive_dependencies_and_bind_preview_key_to_plan(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $secondType = WorkType::query()->create([
+            'tenant_id' => $f['tenant']->id, 'name' => 'Second work', 'code' => 'LG-00002',
+            'active' => true, 'group_code' => 'LG', 'group_name' => 'Двигатель',
+        ]);
+        $second = RequestWork::query()->create([
+            'repair_request_id' => $f['repair']->id, 'name' => 'Second work',
+            'work_type_id' => $secondType->id, 'quantity' => '1', 'norm_hours' => '9',
+        ]);
+        $configured = fn (array $after) => config(['sto_integration.technology_rules_json' => json_encode(
+            (object) [$f['tenant']->id => ['LG-00001' => [], 'LG-00002' => $after]], JSON_THROW_ON_ERROR)]);
+        $configured(['LG-00001']);
+        $f['payload']['operations'][] = ['operationId' => $second->uuid, 'durationMinutes' => 31, 'dependsOn' => []];
+        $peer = $this->response($f);
+        $segment = $peer['routes'][0]['segments'][0];
+        $end = (new \DateTimeImmutable($segment['end']))->modify('+45 minutes')->format('Y-m-d\TH:i:s.v\Z');
+        $peer['routes'][0]['end'] = $end;
+        $peer['routes'][0]['segments'][] = array_replace($segment, [
+            'operationId' => $second->uuid, 'workplaceId' => 'post-2', 'start' => $segment['end'], 'end' => $end,
+        ]);
+        Sanctum::actingAs($f['manager']);
+        Http::fake([self::PEER => Http::response($peer)]);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoStageOneTiming.planningMode', 'configured');
+        $key = $this->option($f);
+        Http::assertSent(fn (ClientRequest $request) => $request->data()['operations'][1]['dependsOn'] === [$f['line']->uuid]
+            && $request->data()['operations'][1]['durationMinutes'] === 31);
+        $forged = $f['payload'];
+        $forged['operations'][0]['dependsOn'] = [$second->uuid];
+        $this->postJson($this->path($f), $forged)->assertUnprocessable()
+            ->assertJsonPath('error.code', 'STO_TECH_DEPENDENCIES_CHANGED');
+        // Same route and times, but a different dependency graph: an old
+        // preview must not authorize the newly configured plan.
+        $configured([]);
+        $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $key])
+            ->assertStatus(409)->assertJsonPath('error.code', 'STO_SELECTION_CHANGED');
+        $this->assertSame(3, $f['repair']->refresh()->revision);
+        $this->assertFalse(DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)->exists());
+        Http::assertSentCount(2);
+        $configured(['LG-00001']);
+        $fresh = $this->option($f);
+        $queued = $this->postJson($this->reservationPath($f), $f['payload'] + ['selectionKey' => $fresh])->assertStatus(202);
+        $row = DB::table('sto_reservation_outbox')->where('command_id', $queued->json('commandId'))->first();
+        $this->assertSame([$f['line']->uuid], json_decode($row->payload, true)['availability']['operations'][1]['dependsOn']);
+        Http::assertSentCount(4);
+    }
+
+    public function test_configured_missing_or_cyclic_rules_fail_before_peer_call(): void
+    {
+        $f = $this->fixture();
+        Sanctum::actingAs($f['manager']);
+        Http::fake();
+        config(['sto_integration.technology_rules_json' => json_encode((object) [$f['tenant']->id => (object) []], JSON_THROW_ON_ERROR)]);
+        $this->postJson($this->path($f), $f['payload'])->assertUnprocessable()
+            ->assertJsonPath('error.code', 'STO_TECH_RULES_MISSING');
+        config(['sto_integration.technology_rules_json' => json_encode((object) [
+            $f['tenant']->id => ['LG-00001' => ['LG-00002'], 'LG-00002' => ['LG-00001']],
+        ], JSON_THROW_ON_ERROR)]);
+        $this->postJson($this->path($f), $f['payload'])->assertUnprocessable()
+            ->assertJsonPath('error.code', 'STO_TECH_RULES_INVALID');
+        Http::assertNothingSent();
+    }
+
+    public function test_technology_rules_are_tenant_scoped_and_transitive(): void
+    {
+        $f = $this->fixture();
+        $g = $this->fixture();
+        config(['sto_integration.technology_rules_json' => json_encode((object) [
+            $f['tenant']->id => ['LG-00001' => [], 'LG-00002' => ['LG-00001'], 'LG-00003' => ['LG-00002']],
+        ], JSON_THROW_ON_ERROR)]);
+        $lines = ['first' => 'LG-00001', 'third' => 'LG-00003', 'another' => 'LG-00001'];
+        $this->assertSame(['first' => [], 'third' => ['first', 'another'], 'another' => []],
+            \App\Services\StoTechnologyRules::dependencies($f['tenant']->id, $lines));
+        $this->assertNull(\App\Services\StoTechnologyRules::dependencies($g['tenant']->id, $lines));
+    }
+
+
 }

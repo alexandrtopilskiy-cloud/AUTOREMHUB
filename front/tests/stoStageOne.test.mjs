@@ -82,3 +82,13 @@ test("stage-1 202 and canonical pending fence, then verified held at same revisi
     assert.equal(store.get("r1").stoStageOneTiming.state,"held");
     assert.equal(sent,1);
 });
+
+test("configured stage-one plan sends only elapsed minutes and leaves dependencies to server", async () => {
+    const {api,calls}=apiFixture();
+    const configured={...request,stoStageOneTiming:{mode:"select",state:"none",planningMode:"configured"}};
+    const p=await api.previewStoTime(configured,{from,to,operations});
+    await api.selectStoTime(configured,p,key);
+    const expected=[{operationId:"line1",durationMinutes:31,dependsOn:[]},{operationId:"line2",durationMinutes:45,dependsOn:[]}];
+    assert.deepEqual(calls[0].body.operations,expected);
+    assert.deepEqual(calls[1].body.operations,expected);
+});
