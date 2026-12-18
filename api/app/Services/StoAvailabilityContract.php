@@ -53,6 +53,10 @@ final class StoAvailabilityContract
             ? ['operationId' => $operationId] : [];
         $known = [
             'station_unavailable' => [409, 'STO_STATION_UNAVAILABLE', 'СТО временно недоступна для записи.'],
+            'replacement_unavailable' => [409, 'STO_RESERVATION_RECONCILIATION_REQUIRED', 'Состояние резерва СТО изменилось. Обновите заявку.'],
+            'reservation_inconsistent' => [409, 'STO_RESERVATION_RECONCILIATION_REQUIRED', 'Требуется сверка резерва СТО.'],
+            'operation_snapshot_unavailable' => [409, 'STO_RESERVATION_OPERATION_SET_CHANGED', 'Не найден сохранённый план работ резерва.'],
+            'operation_set_changed' => [409, 'STO_RESERVATION_OPERATION_SET_CHANGED', 'Состав работ резерва изменился. Перенос времени невозможен.'],
             'missing_mapping' => [409, 'STO_MISSING_MAPPING', 'В СТО не настроено соответствие работы.'],
             'no_capable_post' => [409, 'STO_NO_CAPABLE_POST', 'В СТО нет подходящего активного поста.'],
             'missing_duration' => [409, 'STO_MISSING_DURATION', 'Не задана длительность работы.'],
