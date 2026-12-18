@@ -146,6 +146,35 @@ export function createRequestStore(api) {
      * @param {number} since значение acceptSeq на момент запроса
      * @param {string[]} requested идентификаторы, которые запрашивались
      */
+    // A transport failure, HTTP timeout/5xx or malformed success does not
+    // prove the server rolled back a mutation. Known API rejections do.
+    const definitiveRejection = (error) => [400, 401, 403, 404, 405, 409, 422, 423].includes(error?.status);
+    const validObservation = (request, source) => request?.id === source.id
+        && Number.isInteger(request.revision) && request.revision >= source.revision;
+
+    function startOrdinaryReservation(store, source, kind) {
+        acceptedAt.set(source.id, ++acceptSeq);
+        store.stoTimeSubmissions[source.id] = {sourceRevision: source.revision, status: "sending", kind};
+    }
+
+    async function reconcileOrdinaryFailure(store, source, kind, version, unsent = {}) {
+        if (version !== store.generation) return;
+        // A concurrent newer GET may already have established the outcome.
+        if (store.stoTimeSubmissions[source.id]) {
+            store.stoTimeSubmissions[source.id] = {sourceRevision: source.revision, status: "unknown", kind};
+        }
+        try {
+            const fresh = await api.getRequest(source.id);
+            if (version !== store.generation) return;
+            if (validObservation(fresh, source) && fresh.revision >= (store.get(source.id)?.revision ?? -1)) {
+                store.accept(fresh, unsent);
+            }
+        } catch {
+            // No replay; the explicit refresh and normal poll are GET only.
+        }
+        if (version === store.generation) store.reloadRegistrySilently();
+    }
+
     function clearObservedStoSubmission(store, request) {
         const fence = store.stoTimeSubmissions[request.id];
         if (fence && request.revision > fence.sourceRevision) delete store.stoTimeSubmissions[request.id];
@@ -680,7 +709,10 @@ export function createRequestStore(api) {
                 throw new Error('Сначала сохраните смену СТО отдельно от остальных изменений заявки.');
             }
             if (releasingStation && this.busy) throw new Error("Дождитесь завершения текущей операции");
-            if (releasingStation) this.busy = true;
+            if (releasingStation) {
+                this.busy = true;
+                startOrdinaryReservation(this, baseline, "station_reassignment");
+            }
 
             const task = (async () => {
                 try {
@@ -694,9 +726,12 @@ export function createRequestStore(api) {
                         return;
                     }
 
+                    if (releasingStation && (!validObservation(saved, baseline) || saved.revision === baseline.revision)) {
+                        throw new Error("Ответ изменения СТО не подтверждён.");
+                    }
                     const unsent = Object.fromEntries(
                         requestFields
-                            .filter((key) => !equal(local[key], before[key]))
+                            .filter((key) => (!releasingStation || key !== "stationId") && !equal(local[key], before[key]))
                             .map((key) => [key, clone(local[key])]),
                     );
 
@@ -704,6 +739,24 @@ export function createRequestStore(api) {
                     if (saved.stoReservationTransition != null) this.reloadRegistrySilently();
                     this.saveError = "";
                 } catch (e) {
+                    if (version !== this.generation) return;
+                    if (releasingStation) {
+                        if (definitiveRejection(e)) {
+                            delete this.stoTimeSubmissions[id];
+                        } else {
+                            // The submitted station is an intent, not an unsaved
+                            // local assignment to replay. Preserve only edits made
+                            // after sending, other than the uncertain station.
+                            const unsent = Object.fromEntries(requestFields
+                                .filter(key => key !== "stationId" && !equal(local[key], before[key]))
+                                .map(key => [key, clone(local[key])]));
+                            this.accept(baseline, unsent);
+                            await reconcileOrdinaryFailure(this, baseline, "station_reassignment", version, unsent);
+                            if (version !== this.generation) return;
+                            this.saveError = "Ответ смены СТО не подтверждён. Проверьте состояние заявки; при отсутствии изменений выберите СТО заново.";
+                            throw new Error(this.saveError);
+                        }
+                    }
                     this.saveError = e.message;
 
                     if (e.status === 409) {
@@ -837,37 +890,51 @@ export function createRequestStore(api) {
                 throw new Error("Дождитесь завершения текущей операции");
             }
 
+            const version = this.generation;
+            const source = clone(this.get(id));
+            const kind = source?.stage === 1 && method === "transition" && args[0] === "return"
+                && source.stoStageOneTiming?.mode !== "legacy" ? "stage_release"
+                : source?.stage === 3 && method === "customerSlotDecision" && args[0] === "accepted"
+                    && source.stoTimeRebookMode !== "legacy" ? "stage_confirm" : null;
             this.busy = true;
+            let sent = false;
 
             try {
                 if (this.pending[id]) {
-                    throw new Error("Сначала сохраните изменения кнопкой «Сохранить»",
-                    );
+                    throw new Error("Сначала сохраните изменения кнопкой «Сохранить»");
                 }
 
-                const request = await api[method](
-                    id,
-                    this.get(id).revision,
-                    ...args,
-                );
+                if (kind) startOrdinaryReservation(this, source, kind);
+                sent = true;
+                const request = await api[method](id, source.revision, ...args);
+                if (version !== this.generation) return;
+                if (kind && (!validObservation(request, source) || request.revision === source.revision)) {
+                    throw new Error("Ответ операции с резервом не подтверждён.");
+                }
 
-                this.accept(request);
-                // Этап сменился — счётчик «Ожидают действия» и строки реестра.
+                // Do not roll back a newer canonical response from live polling.
+                if (!kind || request.revision >= (this.get(id)?.revision ?? -1)) this.accept(request);
                 this.reloadRegistrySilently();
-                // Успешное действие снимает прежнюю ошибку (например, отказ «Далее»).
                 this.saveError = "";
 
-                return request;
+                return kind ? this.get(id) : request;
             } catch (e) {
-                this.saveError = e.message;
-
-                if (e.status === 409) {
-                    this.conflict = { id };
+                if (version !== this.generation) return;
+                if (kind && sent) {
+                    if (definitiveRejection(e)) {
+                        delete this.stoTimeSubmissions[id];
+                    } else {
+                        await reconcileOrdinaryFailure(this, source, kind, version);
+                        if (version !== this.generation) return;
+                        this.saveError = "Ответ операции с резервом СТО не подтверждён. Проверьте состояние заявки перед повторным действием.";
+                        throw new Error(this.saveError);
+                    }
                 }
-
+                this.saveError = e.message;
+                if (e.status === 409) this.conflict = { id };
                 throw e;
             } finally {
-                this.busy = false;
+                if (version === this.generation) this.busy = false;
             }
         },
 
@@ -925,13 +992,21 @@ export function createRequestStore(api) {
         },
 
         async refreshStoTime(id) {
-            if (this.busy || this.pending[id]) throw new Error("Дождитесь завершения текущей операции.");
+            if (this.busy || saves.has(id) || (this.pending[id] && !this.stoTimeFenced(id))) {
+                throw new Error("Дождитесь завершения текущей операции.");
+            }
             const version = this.generation;
             this.busy = true;
             try {
                 const fresh = await api.getRequest(id);
                 if (version !== this.generation) return;
-                if (fresh.revision >= (this.get(id)?.revision ?? -1)) this.accept(fresh);
+                const current = this.get(id);
+                if (!current || !validObservation(fresh, current)) {
+                    throw new Error("Получен устаревший ответ. Обновите заявку ещё раз.");
+                }
+                // Do not send or discard any exceptional edits made while saving.
+                const unsent = this.pending[id] ? this.changed(id) : {};
+                this.accept(fresh, unsent);
                 const fence = this.stoTimeSubmissions[id];
                 // An explicit successful refresh after an ambiguous response may
                 // reopen the decision only if the unchanged source is authoritative.
@@ -964,6 +1039,11 @@ export function createRequestStore(api) {
             const before = clone(this.get(id));
             const patch = this.changed(id);
             const fresh = await api.getRequest(id);
+
+            if (choice === "mine" && (this.stoTimeFenced(id) || stoReservationStatus(fresh)
+                || (fresh.stage === 1 && fresh.stoStageOneTiming?.state === "held" && Object.hasOwn(patch, "stationId")))) {
+                throw new Error("Примите данные сервера, проверьте резерв СТО и выполните изменение отдельно.");
+            }
 
             const result =
                 choice === "mine" && Object.keys(patch).length > 0
@@ -1018,4 +1098,5 @@ export function createRequestStore(api) {
         },
     };
 }
+
 
