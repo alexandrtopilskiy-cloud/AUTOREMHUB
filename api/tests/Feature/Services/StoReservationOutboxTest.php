@@ -1131,7 +1131,7 @@ final class StoReservationOutboxTest extends TestCase
         $f['newSlot'] = $start->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i');
         $f['attempts'] = (object) ['preview' => 0, 'rebook' => [], 'status' => 0];
         $newReceipt = array_replace($f['receipt'], ['revision' => 6, 'route' => $new]);
-        $this->enqueue($f);
+        $holdId = $this->enqueue($f);
         Http::fake(function (ClientRequest $request) use ($f, $new, $newReceipt, $outcome) {
             if ($request->url() === 'https://sto.test/api/integrations/v1/schedule/availability') {
                 $f['attempts']->preview++;
@@ -1165,6 +1165,9 @@ final class StoReservationOutboxTest extends TestCase
             return Http::response($f['receipt']);
         });
         $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('delivered', $this->row($holdId)->status);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
         $original = $f['repair']->data['slot'];
         $f['repair']->forceFill([
             'stage' => $source, 'revision' => 5,
@@ -1288,19 +1291,28 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(0, $f['repair']->approvals()->count());
     }
 
-    public function test_connected_manual_time_decision_cannot_bypass_selected_rebook(): void
+    public static function manualTimeDecisionStages(): array
     {
-        foreach ([2, 3] as $source) {
-            $f = $this->decisionRebookFixture($source);
-            $this->actingAs($f['actor']);
-            $path = $source === 2 ? 'station-decision' : 'customer-slot-decision';
-            $field = $source === 2 ? 'stationSlot' : 'slot';
-            $this->postJson('/api/requests/'.$f['repair']->uuid.'/'.$path, [
-                'revision' => 5, 'decision' => 'rescheduled', $field => $f['newSlot'],
-            ])->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_SELECTION_REQUIRED');
-            $this->assertSame(5, $f['repair']->refresh()->revision);
-            $this->assertSame(0, $f['attempts']->preview);
-            $this->assertCount(0, $f['attempts']->rebook);
-        }
+        return ['station' => [2], 'customer' => [3]];
+    }
+
+    #[DataProvider('manualTimeDecisionStages')]
+    public function test_connected_manual_time_decision_cannot_bypass_selected_rebook(int $source): void
+    {
+        // Each case gets its own Laravel HTTP fake and DB transaction.
+        // Reinstalling a wildcard fake in a loop can retain the first
+        // fixture's response and make the second hold require review.
+        $f = $this->decisionRebookFixture($source);
+        $this->actingAs($f['actor']);
+        $path = $source === 2 ? 'station-decision' : 'customer-slot-decision';
+        $field = $source === 2 ? 'stationSlot' : 'slot';
+        $this->postJson('/api/requests/'.$f['repair']->uuid.'/'.$path, [
+            'revision' => 5, 'decision' => 'rescheduled', $field => $f['newSlot'],
+        ])->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_SELECTION_REQUIRED');
+        $this->assertSame(5, $f['repair']->refresh()->revision);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame($f['route'], json_decode($this->binding($f)->remote_route, true));
+        $this->assertSame(0, $f['attempts']->preview);
+        $this->assertCount(0, $f['attempts']->rebook);
     }
 }
