@@ -32,7 +32,7 @@ final class StoAvailabilityService
         // The key identifies the exact sanitized option, not its list index
         // or merely its start time. It is not an authorization credential.
         $result['routes'] = array_map(static fn (array $route): array =>
-            $route + ['selectionKey' => self::routeKey($route)], $result['routes']);
+            $route + ['selectionKey' => self::routeKey($route, $snapshot['payload']['operations'])], $result['routes']);
 
         return ['state' => 'connected', 'revision' => $revision, 'stationId' => $snapshot['stationId']] + $result;
     }
@@ -46,7 +46,7 @@ final class StoAvailabilityService
             throw new ApiException(409, 'STO_STATION_UNCONNECTED', 'Для неподключённой СТО используется обычный выбор времени.');
         }
         foreach ($result['routes'] as $route) {
-            if (hash_equals(self::routeKey($route), $input['selectionKey'])) {
+            if (hash_equals(self::routeKey($route, $snapshot['payload']['operations']), $input['selectionKey'])) {
                 return ['availability' => $snapshot['payload'], 'route' => $route,
                     'fingerprint' => self::fingerprint($snapshot)];
             }
@@ -64,10 +64,10 @@ final class StoAvailabilityService
         }
     }
 
-    private static function routeKey(array $route): string
+    private static function routeKey(array $route, array $operations): string
     {
         return hash('sha256', json_encode([
-            $route['start'], $route['end'],
+            $route['start'], $route['end'], $operations,
             array_map(static fn (array $segment): array => [
                 $segment['operationId'], $segment['workplaceId'], $segment['start'], $segment['end'],
                 $segment['durationMinutes'], $segment['reservedMinutes'],
@@ -204,8 +204,22 @@ final class StoAvailabilityService
         $byId = array_column($submitted, null, 'operationId');
         $types = WorkType::query()->where('tenant_id', $tenantId)->where('active', true)
             ->whereNull('archived_at')->whereIn('id', $lines->pluck('work_type_id')->filter()->unique()->values())
-            ->get(['id', 'group_code', 'group_name'])->keyBy('id');
+            ->get(['id', 'code', 'group_code', 'group_name'])->keyBy('id');
 
+        // Validate every line's catalog before evaluating tenant rules.
+        $codesByLine = [];
+        foreach ($lines as $line) {
+            $type = $types->get($line->work_type_id);
+            if (!$type || !preg_match('/^[A-Z]{2}$/D', (string) $type->group_code)
+                || trim((string) $type->group_name) === '' || mb_strlen((string) $type->group_name) > 255) {
+                throw new ApiException(422, 'STO_WORK_CATALOG_REQUIRED', 'Выберите действующую работу из справочника ARH.',
+                    ['operationId' => $line->uuid]);
+            }
+            $codesByLine[$line->uuid] = $type->code;
+        }
+        // The saved plan remains authoritative for a replacement. For a first
+        // hold, configured precedence is always server-derived.
+        $automatic = $replacement === null ? StoTechnologyRules::dependencies($tenantId, $codesByLine) : null;
         $operations = [];
         foreach ($lines as $line) {
             $estimate = $byId[$line->uuid] ?? null;
@@ -214,12 +228,13 @@ final class StoAvailabilityService
                 throw new ApiException(422, 'STO_WORK_LINES_REQUIRED', 'Укажите длительность каждой сохранённой работы.');
             }
             $type = $types->get($line->work_type_id);
-            if (!$type || !preg_match('/^[A-Z]{2}$/D', (string) $type->group_code)
-                || trim((string) $type->group_name) === '' || mb_strlen((string) $type->group_name) > 255) {
-                throw new ApiException(422, 'STO_WORK_CATALOG_REQUIRED', 'Выберите действующую работу из справочника ARH.',
-                    ['operationId' => $line->uuid]);
-            }
             $deps = $estimate['dependsOn'] ?? [];
+            if ($automatic !== null) {
+                if ($deps !== [] && $deps !== $automatic[$line->uuid]) {
+                    throw new ApiException(422, 'STO_TECH_DEPENDENCIES_CHANGED', 'Технологическую последовательность определяет настроенное правило СТО.');
+                }
+                $deps = $automatic[$line->uuid];
+            }
             if (!array_is_list($deps) || count(array_unique($deps)) !== count($deps)
                 || in_array($line->uuid, $deps, true) || array_diff($deps, array_keys($byId)) !== []) {
                 throw new ApiException(422, 'STO_INVALID_DEPENDENCIES', 'Некорректная последовательность работ.');

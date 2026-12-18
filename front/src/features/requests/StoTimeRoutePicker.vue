@@ -17,6 +17,7 @@ const preview = ref(null);
 const durations = ref({});
 const dependencies = ref({});
 const needsPlan = computed(() => props.request.stage === 1 && props.request.stoStageOneTiming?.state !== "held");
+const configuredPlan = computed(() => props.request.stoStageOneTiming?.planningMode === 'configured');
 const savedWorks = computed(() => props.request.works || []);
 const selectedKey = ref("");
 const loading = ref(false);
@@ -34,7 +35,7 @@ function invalidate() {
 
 watch([fromDay, toDay, () => props.request.id, () => props.request.revision,
     () => props.request.stage, () => props.request.stoTimeRebookMode,
-    () => props.request.stoStageOneTiming?.mode, () => props.request.stoStageOneTiming?.state], invalidate);
+    () => props.request.stoStageOneTiming?.mode, () => props.request.stoStageOneTiming?.state, configuredPlan], invalidate);
 watch(() => props.request.revision, () => { durations.value = {}; dependencies.value = {}; });
 watch(() => props.busy, busy => { if (busy) invalidate(); });
 onMounted(invalidate);
@@ -47,7 +48,7 @@ async function search() {
     try {
         const operations = needsPlan.value ? savedWorks.value.map(work => ({
             operationId: work.id, durationMinutes: Number(durations.value[work.id]),
-            dependsOn: dependencies.value[work.id] || [],
+            dependsOn: configuredPlan.value ? [] : (dependencies.value[work.id] || []),
         })) : undefined;
         const result = await marketplaceApi.previewStoTime({ ...props.request },
             {...utcDateRange(fromDay.value, toDay.value), operations});
@@ -72,13 +73,14 @@ function choose(event) {
         <p>Выберите свободное время из расписания СТО. Слот подтверждается расписанием после отправки запроса.</p>
         <div v-if="needsPlan">
             <p>Укажите фактическую плановую длительность всей строки работ (включая количество), в минутах. Нормо-часы не преобразуются автоматически.</p>
+            <p v-if="configuredPlan">Последовательность работ рассчитает сервер по настроенным технологическим правилам.</p>
             <p v-if="!savedWorks.length">Сначала добавьте и сохраните работы в заявке.</p>
             <div v-for="work in savedWorks" :key="work.id" class="form-grid">
                 <label>
                     {{ work.name }} ({{ work.qty }}) — длительность, мин.
                     <input v-model.number="durations[work.id]" type="number" min="1" max="1440" step="1" :disabled="busy || loading" @input="invalidate" />
                 </label>
-                <label>
+                <label v-if="!configuredPlan">
                     После работ (если есть технологическая зависимость)
                     <select v-model="dependencies[work.id]" multiple :disabled="busy || loading" @change="invalidate">
                         <option v-for="other in savedWorks.filter(row => row.id !== work.id)" :key="other.id" :value="other.id">{{ other.name }}</option>

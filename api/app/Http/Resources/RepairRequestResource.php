@@ -102,6 +102,10 @@ final class RepairRequestResource extends JsonResource
                 default => 'blocked',
             };
             $stageOneTiming = ['mode' => $mode, 'state' => $snapshot['state']];
+            if ($mode === 'select' && $snapshot['state'] !== 'held'
+                && \App\Services\StoTechnologyRules::configuredFor((int) $this->resource->tenant_id)) {
+                $stageOneTiming['planningMode'] = 'configured';
+            }
         }
 
         $data = array_replace(
