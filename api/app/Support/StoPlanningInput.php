@@ -25,8 +25,10 @@ final class StoPlanningInput
             'operations.*.dependsOn.*' => ['required', 'uuid'],
         ];
         if ($selection) {
-            $allowed[] = 'selectionKey';
+            $allowed = [...$allowed, 'selectionKey', 'decision', 'comment'];
             $rules['selectionKey'] = ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'];
+            $rules['decision'] = ['sometimes', 'string', 'in:rescheduled'];
+            $rules['comment'] = ['sometimes', 'string', 'max:10000'];
         }
         ApiInput::only($request, $allowed);
         $revision = ApiInput::revision($request);

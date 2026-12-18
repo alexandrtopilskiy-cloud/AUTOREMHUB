@@ -39,9 +39,9 @@ final class StoAvailabilityService
 
     /** Read-only fresh availability, followed by exact selection matching.
      * Return only server-derived placement, never credentials to the caller. */
-    public function prepareSelection(User $user, string $uuid, int $revision, array $input): array
+    public function prepareSelection(User $user, string $uuid, int $revision, array $input, bool $forDecision = false): array
     {
-        [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input, true);
+        [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input, true, $forDecision);
         if ($result === null) {
             throw new ApiException(409, 'STO_STATION_UNCONNECTED', 'Для неподключённой СТО используется обычный выбор времени.');
         }
@@ -56,9 +56,9 @@ final class StoAvailabilityService
 
     /** Called under the request row lock. Rebuild local authorization,
      * catalog, station and work snapshot without any peer HTTP. */
-    public function assertSelectionCurrent(User $user, string $uuid, int $revision, array $input, array $selection): void
+    public function assertSelectionCurrent(User $user, string $uuid, int $revision, array $input, array $selection, bool $forDecision = false): void
     {
-        $current = $this->snapshot($user, $uuid, $revision, $input, true);
+        $current = $this->snapshot($user, $uuid, $revision, $input, true, $forDecision);
         if (!hash_equals($selection['fingerprint'], self::fingerprint($current))) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
@@ -82,10 +82,10 @@ final class StoAvailabilityService
         return hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR));
     }
 
-    private function queryPreview(User $user, string $uuid, int $revision, array $input, bool $forSelection = false): array
+    private function queryPreview(User $user, string $uuid, int $revision, array $input, bool $forSelection = false, bool $forDecision = false): array
     {
         StoAvailabilityContract::validateHorizon($input['from'], $input['to']);
-        $before = $this->snapshot($user, $uuid, $revision, $input, $forSelection);
+        $before = $this->snapshot($user, $uuid, $revision, $input, $forSelection, $forDecision);
         if ($before['payload'] === null) {
             return [$before, null];
         }
@@ -116,7 +116,7 @@ final class StoAvailabilityService
         // No DB locks are held during remote HTTP. Rebuild the entire
         // authorization/catalog snapshot, not only the connection flag.
         $freshUser = User::query()->findOrFail($user->id);
-        $after = $this->snapshot($freshUser, $uuid, $revision, $input, $forSelection);
+        $after = $this->snapshot($freshUser, $uuid, $revision, $input, $forSelection, $forDecision);
         if ($before !== $after) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
@@ -124,7 +124,7 @@ final class StoAvailabilityService
         return [$before, $result];
     }
 
-    private function snapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection): array
+    private function snapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection, bool $forDecision = false): array
     {
         $requiredRight = match ($user->role) {
             UserRole::Manager => 'requests.manage',
@@ -132,9 +132,9 @@ final class StoAvailabilityService
             UserRole::Customer => 'requests.view',
         };
         abort_unless($user->hasPlatformAccess() && in_array($requiredRight, $user->access_rights ?? [], true), 403);
-        // Until decision-driven rebooking is wired, only the manager may
-        // write via the stage-1 selection endpoint. Stage 2/3 is preview-only.
-        abort_if($forSelection && $user->role !== UserRole::Manager, 403);
+        // A stage 2/3 selection must explicitly represent a rescheduled
+        // decision, not a standalone placement edit. Stage 1 remains manager-only.
+        abort_if($forSelection && (($user->role === UserRole::Manager) === $forDecision), 403);
         $tenantId = $user->tenantId();
         $actor = UserDto::fromUserModel($user);
         $request = RepairRequest::resolveFor($actor, $uuid);

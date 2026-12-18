@@ -24,6 +24,7 @@ use App\Models\User;
 use App\Models\WorkType;
 use App\Services\RepairRequestService;
 use App\Services\StoReservationOutbox;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request as ClientRequest;
@@ -1112,5 +1113,194 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertCount(1, $f['attempts']->terminal);
         $this->assertSame(1, $f['attempts']->status);
         Http::assertSentCount(2);
+    }
+
+    /** Exact overlapping alternative, no second reservation or release. */
+    private function decisionRebookFixture(int $source, bool $estimateChanged = false, string $outcome = 'success'): array
+    {
+        $f = $this->fixture();
+        config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true]);
+        $f['stationUser'] = User::factory()->station()->create(['organization_id' => $f['repair']->stationRecord->organization_id]);
+        $f['line']->forceFill(['hourly_rate' => '1000', 'line_amount' => '1000'])->save();
+        $new = $f['route'];
+        $start = CarbonImmutable::parse($new['start'])->addMinutes(15);
+        $end = $start->addMinutes(45);
+        $new['start'] = $new['segments'][0]['start'] = $start->format('Y-m-d\TH:i:s.v\Z');
+        $new['end'] = $new['segments'][0]['end'] = $end->format('Y-m-d\TH:i:s.v\Z');
+        $f['newRoute'] = $new;
+        $f['newSlot'] = $start->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i');
+        $f['attempts'] = (object) ['preview' => 0, 'rebook' => [], 'status' => 0];
+        $newReceipt = array_replace($f['receipt'], ['revision' => 6, 'route' => $new]);
+        $this->enqueue($f);
+        Http::fake(function (ClientRequest $request) use ($f, $new, $newReceipt, $outcome) {
+            if ($request->url() === 'https://sto.test/api/integrations/v1/schedule/availability') {
+                $f['attempts']->preview++;
+                $this->assertSame([
+                    'requestId' => $f['repair']->uuid, 'reservationId' => $f['receipt']['reservationId'], 'revision' => 3,
+                ], $request->data()['replacement']);
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'generatedAt' => now()->utc()->format('Y-m-d\TH:i:s.v\Z'),
+                    'utcOffset' => 180, 'advisory' => true, 'routes' => [$new],
+                ]);
+            }
+            if ($request->method() === 'GET') {
+                $f['attempts']->status++;
+                return Http::response($outcome === 'conflict' ? $f['receipt'] : $newReceipt);
+            }
+            if ($request->url() === self::BASE.'/'.$f['receipt']['reservationId'].'/rebook') {
+                $f['attempts']->rebook[] = $request->data();
+                if ($outcome === 'lost') {
+                    throw new \RuntimeException('transport disconnected after replacement');
+                }
+                if ($outcome === 'conflict') {
+                    return Http::response(['error' => 'slot_conflict'], 409);
+                }
+                if ($outcome === 'local_failure') {
+                    $f['repair']->periods()->delete();
+                }
+                return Http::response($newReceipt);
+            }
+            $this->assertSame(self::BASE, $request->url()); // no release or confirm
+            return Http::response($f['receipt']);
+        });
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $original = $f['repair']->data['slot'];
+        $f['repair']->forceFill([
+            'stage' => $source, 'revision' => 5,
+            'estimate_version' => $estimateChanged ? 1 : 0,
+            'data' => array_replace($f['repair']->data, ['stationSlot' => $source === 3 ? $original : '']),
+        ])->save();
+        RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => $source,
+            'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        $f['actor'] = $source === 2 ? $f['stationUser'] : $f['customer'];
+        $f['planning'] = array_intersect_key($f['availability'], array_flip(['from', 'to', 'limit'])) + ['revision' => 5];
+        return $f;
+    }
+
+    private function selectDecisionRebook(array $f): string
+    {
+        $this->actingAs($f['actor']);
+        $url = '/api/requests/'.$f['repair']->uuid;
+        $key = $this->postJson($url.'/sto-availability', $f['planning'])->assertOk()->json('routes.0.selectionKey');
+        return $this->postJson($url.'/sto-reservation', $f['planning'] + [
+            'selectionKey' => $key, 'decision' => 'rescheduled', 'comment' => 'Другое время визита',
+        ])->assertStatus(202)->assertJsonPath('revision', 6)->assertJsonPath('selectedRoute.start', $f['newRoute']['start'])
+            ->json('commandId');
+    }
+
+    public static function decisionRebooks(): array
+    {
+        return [
+            'station to customer' => [2, false, 3, 'success'],
+            'station to manager for estimate review' => [2, true, 1, 'success'],
+            'customer to manager' => [3, false, 1, 'success'],
+            'lost response reconciled' => [3, false, 1, 'lost'],
+        ];
+    }
+
+    #[DataProvider('decisionRebooks')]
+    public function test_selected_time_decision_keeps_old_hold_until_verified_rebook(
+        int $source, bool $estimateChanged, int $target, string $outcome,
+    ): void {
+        $f = $this->decisionRebookFixture($source, $estimateChanged, $outcome);
+        $original = $f['repair']->data;
+        $id = $this->selectDecisionRebook($f);
+        $row = $this->row($id);
+        $saved = $f['repair']->refresh();
+        $this->assertSame(6, $saved->revision);
+        $this->assertSame($source, $saved->stage->value);
+        $this->assertSame($original, $saved->data);
+        $this->assertSame('pending', $row->status);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame($f['route'], json_decode($this->binding($f)->remote_route, true));
+        $this->assertSame(0, $saved->approvals()->count());
+        $this->assertSame([
+            'actorId' => $f['actor']->id, 'comment' => 'Другое время визита',
+            'slot' => $f['newSlot'], 'targetStage' => $target,
+        ], json_decode($row->transition_intent, true));
+        $url = '/api/requests/'.$saved->uuid;
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stoReservationTransition.kind', 'time_rebook')
+            ->assertJsonPath('request.stoReservationTransition.targetStage', $target);
+        $this->assertCount(0, $f['attempts']->rebook);
+        $this->assertSame(2, $f['attempts']->preview);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        $saved->refresh();
+        $this->assertSame($target, $saved->stage->value);
+        $this->assertSame(7, $saved->revision);
+        $this->assertSame($f['newSlot'], $saved->data[$source === 2 ? 'stationSlot' : 'slot']);
+        $this->assertSame($f['newRoute'], json_decode($this->binding($f)->remote_route, true));
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame($f['receipt']['reservationId'], $this->binding($f)->remote_reservation_id);
+        $this->assertSame('delivered', $this->row($id)->status);
+        $this->assertSame($outcome === 'lost' ? 'status' : 'command', $this->row($id)->resolution);
+        $this->assertNull($this->outbox()->terminalTransitionSnapshot($saved));
+        $this->assertSame(1, $saved->approvals()->count());
+        $this->assertSame('Другое время визита', $saved->approvals()->firstOrFail()->comment);
+        $this->assertSame($f['actor']->id, $saved->approvals()->firstOrFail()->actor_id);
+        $this->assertCount(1, $f['attempts']->rebook);
+        $payload = $f['attempts']->rebook[0];
+        $this->assertArrayNotHasKey('comment', $payload);
+        $this->assertArrayNotHasKey('actorId', $payload);
+        $this->assertArrayNotHasKey('replacement', $payload['availability']);
+        $this->assertSame($id, $payload['commandId']);
+        $this->assertSame($outcome === 'lost' ? 1 : 0, $f['attempts']->status);
+    }
+
+    public function test_rebook_conflict_preserves_old_hold_and_fences_decision(): void
+    {
+        $f = $this->decisionRebookFixture(3, outcome: 'conflict');
+        $id = $this->selectDecisionRebook($f);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->row($id)->status);
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+        $this->assertSame(0, $f['repair']->approvals()->count());
+        $this->assertSame($f['route'], json_decode($this->binding($f)->remote_route, true));
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->outbox()->terminalTransitionSnapshot($f['repair'])['status']);
+    }
+
+    public function test_rebook_actor_revoked_before_delivery_never_moves_capacity(): void
+    {
+        $f = $this->decisionRebookFixture(2);
+        $id = $this->selectDecisionRebook($f);
+        $f['actor']->forceFill(['access_revoked_at' => now()])->save();
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->row($id)->status);
+        $this->assertCount(0, $f['attempts']->rebook);
+        $this->assertSame(2, $f['repair']->refresh()->stage->value);
+        $this->assertSame($f['route'], json_decode($this->binding($f)->remote_route, true));
+    }
+
+    public function test_rebook_verified_receipt_retained_if_local_decision_cannot_finish(): void
+    {
+        $f = $this->decisionRebookFixture(3, outcome: 'local_failure');
+        $id = $this->selectDecisionRebook($f);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $row = $this->row($id);
+        $this->assertSame('needs_review', $row->status);
+        $this->assertSame('local_transition_failed', $row->last_error_code);
+        $this->assertSame($f['newRoute'], json_decode($this->binding($f)->remote_route, true));
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+        $this->assertSame(0, $f['repair']->approvals()->count());
+    }
+
+    public function test_connected_manual_time_decision_cannot_bypass_selected_rebook(): void
+    {
+        foreach ([2, 3] as $source) {
+            $f = $this->decisionRebookFixture($source);
+            $this->actingAs($f['actor']);
+            $path = $source === 2 ? 'station-decision' : 'customer-slot-decision';
+            $field = $source === 2 ? 'stationSlot' : 'slot';
+            $this->postJson('/api/requests/'.$f['repair']->uuid.'/'.$path, [
+                'revision' => 5, 'decision' => 'rescheduled', $field => $f['newSlot'],
+            ])->assertStatus(409)->assertJsonPath('error.code', 'STO_RESERVATION_SELECTION_REQUIRED');
+            $this->assertSame(5, $f['repair']->refresh()->revision);
+            $this->assertSame(0, $f['attempts']->preview);
+            $this->assertCount(0, $f['attempts']->rebook);
+        }
     }
 }
