@@ -6,6 +6,7 @@
  */
 
 import { requestFields } from "../data/permissions.js";
+import { stoTimeRebookMode } from "../api/stoScheduling.js";
 
 /* Фоновое обновление справочников и references (ЗЧ, поставщики…), мс. */
 const CATALOG_REFRESH_MS = 60_000;
@@ -145,6 +146,11 @@ export function createRequestStore(api) {
      * @param {number} since значение acceptSeq на момент запроса
      * @param {string[]} requested идентификаторы, которые запрашивались
      */
+    function clearObservedStoSubmission(store, request) {
+        const fence = store.stoTimeSubmissions[request.id];
+        if (fence && request.revision > fence.sourceRevision) delete store.stoTimeSubmissions[request.id];
+    }
+
     function applyRemoteRequests(store, remote, since, requested = []) {
         const keepLocal = (id) =>
             store.pending[id] || saves.has(id) || (acceptedAt.get(id) || 0) > since;
@@ -167,6 +173,7 @@ export function createRequestStore(api) {
             // Эталон берём из ответа, а не из store.get(id): в App.data()
             // хранилище реактивно и get() возвращает Proxy.
             baselines.set(request.id, clone(request));
+            clearObservedStoSubmission(store, request);
         }
 
         // Удалённые или недоступные ЗР сервер не вернул — убираем из кэша.
@@ -179,6 +186,7 @@ export function createRequestStore(api) {
 
             for (const id of missing) {
                 baselines.delete(id);
+                delete store.stoTimeSubmissions[id];
             }
         }
     }
@@ -239,6 +247,7 @@ export function createRequestStore(api) {
             accessRights: [],
         },
         pending: {},
+        stoTimeSubmissions: {},
         busy: false,
         loading: false,
         saveError: "",
@@ -255,6 +264,11 @@ export function createRequestStore(api) {
 
         get(id) {
             return this.requests.find((request) => request.id === id);
+        },
+
+        stoTimeFenced(id) {
+            return !!this.stoTimeSubmissions[id]
+                || this.get(id)?.stoReservationTransition?.kind === 'time_rebook';
         },
 
         /**
@@ -329,7 +343,8 @@ export function createRequestStore(api) {
             const keep = new Set(keepIds);
             const removed = this.requests.filter(
                 (request) =>
-                    !keep.has(request.id) && !this.pending[request.id] && !saves.has(request.id),
+                    !keep.has(request.id) && !this.pending[request.id] && !saves.has(request.id)
+                    && !this.stoTimeSubmissions[request.id],
             );
 
             if (!removed.length) {
@@ -428,6 +443,7 @@ export function createRequestStore(api) {
             acceptedAt.set(server.id, ++acceptSeq);
 
             this.pending[server.id] = Object.keys(unsent).length > 0;
+            clearObservedStoSubmission(this, server);
         },
 
         /* ─── Загрузка ─── */
@@ -631,6 +647,7 @@ export function createRequestStore(api) {
         /* ─── Сохранение ─── */
 
         async save(id) {
+            if (this.stoTimeFenced(id)) throw new Error('Ожидается сверка переноса времени СТО.');
             if (saves.has(id)) {
                 await saves.get(id);
 
@@ -806,6 +823,7 @@ export function createRequestStore(api) {
         /* ─── Действия ─── */
 
         async act(id, method, ...args) {
+            if (this.stoTimeFenced(id)) throw new Error('Ожидается сверка переноса времени СТО.');
             if (this.busy) {
                 throw new Error("Дождитесь завершения текущей операции");
             }
@@ -841,6 +859,79 @@ export function createRequestStore(api) {
                 throw e;
             } finally {
                 this.busy = false;
+            }
+        },
+
+        /** Execute one exact rebook; 202 means queued, never synthesize a request revision/slot. */
+        async submitStoTime(id, preview, selectionKey, comment) {
+            if (this.busy || this.pending[id] || saves.has(id) || this.stoTimeFenced(id)) {
+                throw new Error("Сохраните изменения и дождитесь завершения операции.");
+            }
+            const source = clone(this.get(id));
+            if (stoTimeRebookMode(source) !== "select" || preview?.requestId !== id
+                || preview.revision !== source.revision || preview.stage !== source.stage) {
+                throw new Error("Выбранное время устарело. Обновите заявку.");
+            }
+            const version = this.generation;
+            this.busy = true;
+            acceptedAt.set(id, ++acceptSeq);
+            this.stoTimeSubmissions[id] = {sourceRevision: source.revision, status: "sending"};
+            let receipt = null;
+            let failure = null;
+            try {
+                try {
+                    receipt = await api.selectStoTime(source, preview, selectionKey, comment);
+                } catch (error) {
+                    failure = error;
+                }
+                if (version !== this.generation) return;
+                if (this.stoTimeSubmissions[id]) {
+                    this.stoTimeSubmissions[id] = {
+                        sourceRevision: source.revision, status: receipt ? "pending" : "unknown",
+                    };
+                }
+                // Read-only reconciliation even after transport failure. A known 202
+                // remains fenced until an authoritative newer revision is observed.
+                try {
+                    const fresh = await api.getRequest(id);
+                    if (version !== this.generation) return;
+                    if (fresh.revision >= (this.get(id)?.revision ?? -1)) this.accept(fresh);
+                    if (failure?.status >= 400 && failure.status < 500 && fresh.revision === source.revision
+                        && !fresh.stoReservationTransition) delete this.stoTimeSubmissions[id];
+                } catch {
+                    // Keep the fence; ordinary live polling or explicit refresh retries GET only.
+                }
+                this.reloadRegistrySilently();
+                if (failure) {
+                    if (this.stoTimeSubmissions[id]) {
+                        throw new Error("Результат переноса не подтверждён. Закройте окно и обновите заявку перед повторной попыткой.");
+                    }
+                    throw failure;
+                }
+                this.saveError = "";
+                return receipt;
+            } finally {
+                if (version === this.generation) this.busy = false;
+            }
+        },
+
+        async refreshStoTime(id) {
+            if (this.busy || this.pending[id]) throw new Error("Дождитесь завершения текущей операции.");
+            const version = this.generation;
+            this.busy = true;
+            try {
+                const fresh = await api.getRequest(id);
+                if (version !== this.generation) return;
+                if (fresh.revision >= (this.get(id)?.revision ?? -1)) this.accept(fresh);
+                const fence = this.stoTimeSubmissions[id];
+                // An explicit successful refresh after an ambiguous response may
+                // reopen the decision only if the unchanged source is authoritative.
+                if (fence?.status === "unknown" && fresh.revision === fence.sourceRevision
+                    && !fresh.stoReservationTransition) delete this.stoTimeSubmissions[id];
+                this.reloadRegistrySilently();
+                return this.get(id);
+            } finally {
+                if (version === this.generation) this.busy = false;
             }
         },
 
@@ -910,6 +1001,8 @@ export function createRequestStore(api) {
             this.chatUnreadTotal = 0;
             this.changeRegistry = [];
             this.pending = {};
+            this.stoTimeSubmissions = {};
+            this.busy = false;
             this.saveError = "";
             this.conflict = null;
             this.loading = false;

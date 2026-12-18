@@ -152,7 +152,7 @@ export default {
                 : null;
         },
         currentView() {
-            if (!this.current || !this.active?.lockDenied) {
+            if (!this.current || (!this.active?.lockDenied && !this.store.stoTimeFenced(this.current.id))) {
                 return this.current;
             }
 
@@ -163,13 +163,15 @@ export default {
                         Array.isArray(value)
                             ? []
                             : typeof value === "boolean"
-                              ? false
+                              ? (!this.active?.lockDenied && key.startsWith("canView") ? value : false)
                               : value,
                     ],
                 ),
             );
 
-            return { ...this.current, permissions };
+            return { ...this.current, permissions,
+                ...(this.store.stoTimeFenced(this.current.id) ? {stoTimeRebookMode: 'blocked'} : {}),
+            };
         },
         activeRecordView() {
             const record = this.active?.record;
@@ -1695,6 +1697,13 @@ export default {
                     if (this.store.pending[key])
                         throw new Error(this.store.saveError || "Не удалось сохранить изменения заявки");
                 }
+                if (method === 'stoTimeRebook') {
+                    if (this.active?.lockDenied) throw new Error('Заявка открыта без права изменения.');
+                    const receipt = await this.store.submitStoTime(key, ...args);
+                    if (receipt) this.notify('Запрос переноса времени принят. Проверяется состояние резерва СТО.');
+                    return receipt;
+                }
+                if (method === 'refreshStoTime') return await this.store.refreshStoTime(key);
                 const result = await this.store.act(key, method, ...args);
                 // «Далее по маршруту», «Вернуть», «Согласовать» / «Не согласовано»:
                 // решение принято — ЗР закрывается у текущего пользователя.
@@ -2458,6 +2467,7 @@ export default {
                                 :records="store.records"
                                 :references="store.references"
                                 :busy="store.busy"
+                                :sto-time-submission="store.stoTimeSubmissions[current.id] || null"
                                 :dirty="Boolean(store.pending[current.id])"
                                 :chat-created="Boolean(chatSummary(current.id))"
                                 :chat-unread="

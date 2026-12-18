@@ -2100,3 +2100,34 @@ test("Options API component rendering and interactive methods", async (context) 
         await server.close();
     }
 });
+
+
+test("existing time decision dialogs distinguish legacy, exact selection and blocked modes", async () => {
+    const server = await createServer({
+        root, server: {middlewareMode: true, hmr: false, watch: null},
+        appType: "custom", optimizeDeps: {noDiscovery: true, include: []}, logLevel: "error",
+    });
+    try {
+        for (const [path, stage, decision] of [
+            ["/src/features/requests/StationDecisionDialog.vue", 2, {decision: "rescheduled"}],
+            ["/src/features/requests/CustomerSlotDecisionDialog.vue", 3, {}],
+        ]) {
+            const {default: Dialog} = await server.ssrLoadModule(path);
+            for (const mode of ["legacy", "select", "blocked"]) {
+                const html = await renderToString(createSSRApp(Dialog, {
+                    request: {...request(), stage, stoTimeRebookMode: mode}, perform: async () => {}, ...decision,
+                }));
+                if (mode === "select") {
+                    assert.match(html, /Найти свободное время/);
+                    assert.doesNotMatch(html, /Перенос времени недоступен/);
+                } else if (mode === "legacy") {
+                    assert.match(html, /(?:Новое|Желаемая дата и) время визита/);
+                    assert.doesNotMatch(html, /Найти свободное время/);
+                } else {
+                    assert.match(html, /Перенос времени недоступен/);
+                    assert.doesNotMatch(html, /Найти свободное время/);
+                }
+            }
+        }
+    } finally { await server.close(); }
+});
