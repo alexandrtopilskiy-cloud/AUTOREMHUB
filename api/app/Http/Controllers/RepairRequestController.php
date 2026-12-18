@@ -25,6 +25,7 @@ use App\Http\Resources\WorkOrderResource;
 use App\Models\RepairRequest;
 use App\Services\RepairRequestService;
 use App\Services\RequestRegistryService;
+use App\Services\StoReservationOutbox;
 use App\Support\ApiPresenter;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Http\JsonResponse;
@@ -150,22 +151,22 @@ final class RepairRequestController
         ]);
     }
 
-    public function next(TransitionRequest $request, string $id): RepairRequestResource
+    public function next(TransitionRequest $request, string $id): RepairRequestResource|JsonResponse
     {
         return $this->transition($request, $id, TransitionAction::Next);
     }
 
-    public function returnBack(TransitionRequest $request, string $id): RepairRequestResource
+    public function returnBack(TransitionRequest $request, string $id): RepairRequestResource|JsonResponse
     {
         return $this->transition($request, $id, TransitionAction::Return);
     }
 
-    private function transition(TransitionRequest $request, string $id, TransitionAction $action): RepairRequestResource
+    private function transition(TransitionRequest $request, string $id, TransitionAction $action): RepairRequestResource|JsonResponse
     {
         $dto = TransitionDto::fromRequest($request, $id, $action);
         $document = $this->service->transition($request->user(), $dto);
 
-        return new RepairRequestResource($document);
+        return $this->transitionResponse($document);
     }
 
     public function stationDecision(StationDecisionRequest $request, string $id): RepairRequestResource
@@ -176,12 +177,22 @@ final class RepairRequestController
         return new RepairRequestResource($document);
     }
 
-    public function customerSlotDecision(CustomerSlotDecisionRequest $request, string $id): RepairRequestResource
+    public function customerSlotDecision(CustomerSlotDecisionRequest $request, string $id): RepairRequestResource|JsonResponse
     {
         $dto = CustomerSlotDecisionDto::fromRequest($request, $id);
         $document = $this->service->customerSlotDecision($request->user(), $dto);
 
-        return new RepairRequestResource($document);
+        return $this->transitionResponse($document);
+    }
+
+    private function transitionResponse(RepairRequest $document): RepairRequestResource|JsonResponse
+    {
+        $resource = new RepairRequestResource($document);
+        $intent = app(StoReservationOutbox::class)->terminalTransitionSnapshot($document);
+
+        return $intent !== null && $intent['revision'] === $document->revision
+            ? $resource->response()->setStatusCode(202)
+            : $resource;
     }
 
     public function acceptVehicle(AcceptVehicleRequest $request, string $id): RepairRequestResource

@@ -4,14 +4,21 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\DTO\CustomerSlotDecisionDto;
+use App\DTO\TransitionDto;
+use App\Enums\ApprovalDecision;
 use App\Enums\OrganizationKind;
 use App\Enums\RepairStage;
+use App\Enums\ReviewContext;
+use App\Enums\TransitionAction;
+use App\Enums\UserRole;
 use App\Exceptions\ApiException;
 use App\Exceptions\StoReservationException;
 use App\Models\RepairRequest;
 use App\Models\Station;
 use App\Models\StoIntegration;
 use App\Models\WorkType;
+use App\Models\User;
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Support\Facades\DB;
@@ -229,6 +236,94 @@ final class StoReservationOutbox
         return (bool) config('sto_integration.reservation_flow') && (bool) config('sto_integration.reservation_worker');
     }
 
+    /**
+     * Only the two actual lifecycle decisions may create a terminal intent.
+     * A verified terminal effect is consumed through the existing transition
+     * path, not by creating another command.
+     */
+    public function requiresTerminalIntent(RepairRequest $request, string $action): bool
+    {
+        if (!self::flowEnabled()) {
+            return false;
+        }
+        $binding = $this->binding($request);
+        if (!$binding || $binding->remote_state !== 'HELD') {
+            return false;
+        }
+        $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
+        if (!in_array($action, ['release', 'confirm'], true)
+            || !self::allowedStage($action, $request->stage->value)) {
+            $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+        }
+        return true;
+    }
+
+    /** Local-only status to accompany the regular authorized request resource.
+     * A delivered intent is visible at its queued revision (e.g. response
+     * racing with the worker); after the successful transition it disappears.
+     */
+    public function terminalTransitionSnapshot(RepairRequest $request): ?array
+    {
+        if (!in_array($request->stage, [RepairStage::ManagerRouting, RepairStage::CustomerApproval], true)) {
+            return null;
+        }
+        $row = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
+            ->whereNotNull('transition_intent')
+            ->where(fn ($query) => $query->where('revision', $request->revision)->orWhere('status', '<>', 'delivered'))
+            ->orderByDesc('revision')->first();
+        return $row ? [
+            'action' => $row->action, 'status' => $row->status,
+            'revision' => (int) $row->revision, 'targetStage' => $row->action === 'release' ? 0 : 4,
+        ] : null;
+    }
+
+    private static function assertTerminalIntent(string $action, int $stage, ?array $intent): void
+    {
+        if ($intent === null) {
+            return;
+        }
+        if (!in_array([$action, $stage], [['release', 1], ['confirm', 3]], true)
+            || array_keys($intent) !== ['actorId', 'comment']
+            || !is_int($intent['actorId']) || $intent['actorId'] <= 0
+            || !is_string($intent['comment']) || mb_strlen($intent['comment']) > 10000) {
+            throw new InvalidArgumentException('Invalid local transition intent.');
+        }
+    }
+
+    private static function intentHash(string $action, ?string $reservationId, array $payload, ?array $route, ?array $intent): string
+    {
+        $parts = [$action, $reservationId, $payload, $route];
+        // Preserve the exact hash of all existing journal entries.
+        if ($intent !== null) {
+            $parts[] = $intent;
+        }
+        return hash('sha256', self::encode($parts));
+    }
+
+    /** Recheck author and source scenario before sending and before applying
+     * the verified effect. The saved actor never comes from the peer. */
+    private function terminalActor(RepairRequest $request, string $action, array $intent): User
+    {
+        $actor = User::query()->with('organization')->find($intent['actorId']);
+        if (!$actor || !$actor->hasPlatformAccess() || $actor->tenantId() !== (int) $request->tenant_id) {
+            $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+        }
+        if ($action === 'release' && ($actor->role !== UserRole::Manager
+            || !in_array('requests.manage', $actor->access_rights ?? [], true)
+            || $request->stage !== RepairStage::ManagerRouting
+            || $request->review_context === ReviewContext::StationChanges)) {
+            $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+        }
+        if ($action === 'confirm' && ($actor->role !== UserRole::Customer
+            || !in_array('requests.view', $actor->access_rights ?? [], true)
+            || (int) $actor->organization_id !== (int) $request->customer_organization_id
+            || $request->stage !== RepairStage::CustomerApproval
+            || empty($request->data['stationSlot']))) {
+            $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+        }
+        return $actor;
+    }
+
     /** Use actual STO end time instead of the legacy norm-hour calculation
      * for a verified current plan. If work changed but the slot is still the
      * verified one, preserve its UTC start (including a 15-minute grid) when
@@ -396,18 +491,22 @@ final class StoReservationOutbox
      */
     public function enqueue(
         int $tenantId, string $requestUuid, int $revision, string $action,
-        ?array $availability = null, ?array $route = null,
+        ?array $availability = null, ?array $route = null, ?array $transitionIntent = null,
     ): string {
         if (!in_array($action, ['hold', 'rebook', 'confirm', 'release'], true)) {
             throw new InvalidArgumentException('Invalid reservation action.');
         }
-        return DB::transaction(function () use ($tenantId, $requestUuid, $revision, $action, $availability, $route): string {
+        return DB::transaction(function () use ($tenantId, $requestUuid, $revision, $action, $availability, $route, $transitionIntent): string {
             $request = RepairRequest::query()->where('tenant_id', $tenantId)->where('uuid', $requestUuid)
                 ->lock(RepairRequest::ROW_LOCK)->firstOrFail();
             $stage = $request->stage->value;
             if ($request->revision !== $revision
                 || !self::allowedStage($action, $stage)) {
                 $this->conflict('STO_STALE_REQUEST');
+            }
+            self::assertTerminalIntent($action, $stage, $transitionIntent);
+            if ($transitionIntent !== null) {
+                $this->terminalActor($request, $action, $transitionIntent);
             }
             $connection = $this->currentConnection($request);
             if (!$connection || !is_string($connection->outgoing_token)) {
@@ -472,7 +571,7 @@ final class StoReservationOutbox
             } elseif ($action === 'confirm') {
                 $this->assertCurrentPlacement($request, $binding);
             }
-            $hash = hash('sha256', self::encode([$action, $reservationId, $payload, $currentRoute]));
+            $hash = self::intentHash($action, $reservationId, $payload, $currentRoute, $transitionIntent);
             if ($previous) {
                 if ($previous->intent_hash !== $hash || $previous->work_snapshot_hash !== $workSnapshotHash) {
                     $this->conflict('STO_COMMAND_CONFLICT');
@@ -494,6 +593,7 @@ final class StoReservationOutbox
                 'source_stage' => $stage, 'reservation_id' => $reservationId,
                 'payload' => self::encode($payload), 'current_route' => $currentRoute === null ? null : self::encode($currentRoute),
                 'intent_hash' => $hash, 'work_snapshot_hash' => $workSnapshotHash,
+                'transition_intent' => $transitionIntent === null ? null : self::encode($transitionIntent),
                 'status' => 'pending', 'next_attempt_at' => now(),
                 'created_at' => now(), 'updated_at' => now(),
             ]);
@@ -532,6 +632,10 @@ final class StoReservationOutbox
             return false;
         }
         try {
+            $intent = self::decode($command->transition_intent);
+            if ($intent !== null) {
+                $this->terminalActor($request, $command->action, $intent);
+            }
             if (in_array($command->action, ['hold', 'rebook'], true)) {
                 $this->assertCatalog($request, $payload['availability']);
                 $this->assertRouteTime($request, $payload['route']);
@@ -581,7 +685,8 @@ final class StoReservationOutbox
     }
 
     /** Persist the verified remote effect even if ARH moved meanwhile. Only
-     * mark delivered if the local intent is still current; never change stage. */
+     * mark delivered if the local intent is still current. For an authorized
+     * terminal intent, consume the receipt and finish the normal transition. */
     private function complete(object $command, object $binding, array $payload, array $receipt, string $resolution): void
     {
         DB::transaction(function () use ($command, $binding, $payload, $receipt, $resolution): void {
@@ -609,6 +714,32 @@ final class StoReservationOutbox
                 'delivered_at' => $fresh ? now() : null, 'last_error_code' => $fresh ? null : 'stale_local_request',
                 'lease_token' => null, 'lease_until' => null, 'next_attempt_at' => null, 'updated_at' => now(),
             ]);
+            if ($fresh && $command->transition_intent !== null) {
+                try {
+                    // Nested savepoint: if normal workflow validation fails,
+                    // retain the remote receipt, but roll back every local
+                    // stage/approval/event side effect.
+                    DB::transaction(function () use ($request, $command): void {
+                        $intent = self::decode($command->transition_intent);
+                        $actor = $this->terminalActor($request, $command->action, $intent);
+                        $service = app(RepairRequestService::class);
+                        $saved = $command->action === 'release'
+                            ? $service->transition($actor, new TransitionDto(
+                                $request->uuid, $request->revision, TransitionAction::Return, $intent['comment']))
+                            : $service->customerSlotDecision($actor, new CustomerSlotDecisionDto(
+                                $request->uuid, $request->revision, ApprovalDecision::Accepted, $intent['comment']));
+                        $target = $command->action === 'release' ? RepairStage::Draft : RepairStage::WaitingVehicle;
+                        if ($saved->stage !== $target) {
+                            $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+                        }
+                    });
+                } catch (\Throwable) {
+                    DB::table(self::COMMANDS)->where('command_id', $command->command_id)->update([
+                        'status' => 'needs_review', 'last_error_code' => 'local_transition_failed',
+                        'delivered_at' => null, 'updated_at' => now(),
+                    ]);
+                }
+            }
         });
     }
 
@@ -645,10 +776,12 @@ final class StoReservationOutbox
         try {
             $payload = self::decode($command->payload);
             $route = self::decode($command->current_route);
+            $intent = self::decode($command->transition_intent);
+            self::assertTerminalIntent($command->action, (int) $command->source_stage, $intent);
             $expected = StoReservationContract::command($command->action, $payload, $command->reservation_id, $route);
             if ($expected['connectionId'] !== $binding->connection_id || $expected['requestId'] !== $binding->request_uuid
                 || $expected['revision'] !== (int) $command->revision || $payload['commandId'] !== $command->command_id
-                || !hash_equals($command->intent_hash, hash('sha256', self::encode([$command->action, $command->reservation_id, $payload, $route])))) {
+                || !hash_equals($command->intent_hash, self::intentHash($command->action, $command->reservation_id, $payload, $route, $intent))) {
                 $this->review($command, 'invalid_saved_command');
                 return;
             }

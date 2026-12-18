@@ -4,11 +4,16 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Services;
 
+use App\DTO\CustomerSlotDecisionDto;
+use App\DTO\TransitionDto;
 use App\DTO\UserDto;
+use App\Enums\ApprovalDecision;
 use App\Enums\RepairStage;
+use App\Enums\TransitionAction;
 use App\Exceptions\ApiException;
 use App\Models\Organization;
 use App\Models\RepairRequest;
+use App\Models\RequestStatusPeriod;
 use App\Models\RequestWork;
 use App\Models\Station;
 use App\Models\StoIntegration;
@@ -77,7 +82,7 @@ final class StoReservationOutboxTest extends TestCase
         ]]];
         $receipt = ['version' => 1, 'connectionId' => $connection->connection_id, 'requestId' => $repair->uuid,
             'reservationId' => 'reservation-'.$tenant->id, 'revision' => 3, 'state' => 'HELD', 'route' => $route];
-        return compact('tenant', 'manager', 'repair', 'line', 'type', 'connection', 'availability', 'route', 'receipt');
+        return compact('tenant', 'manager', 'customer', 'repair', 'line', 'type', 'connection', 'availability', 'route', 'receipt');
     }
 
     private function outbox(): StoReservationOutbox
@@ -719,5 +724,208 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame('remote_diverged', $this->row($id)->last_error_code);
         $this->assertNull(DB::table('sto_request_reservations')->where('id', $this->row($id)->binding_id)->value('remote_reservation_id'));
         $this->assertSame(1, DB::table('sto_request_reservations')->where('repair_request_id', $f['repair']->id)->where('remote_state', 'RELEASED')->count());
+    }
+
+    private function terminalFixture(string $action, bool $loseReceipt = false, bool $localFailure = false): array
+    {
+        $f = $this->fixture();
+        config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true]);
+        $this->enqueue($f);
+        $source = $action === 'release' ? 1 : 3;
+        $receipt = array_replace($f['receipt'], [
+            'revision' => 4, 'state' => $action === 'release' ? 'RELEASED' : 'CONFIRMED',
+        ]);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/'.$action;
+        // Laravel records completed HTTP exchanges, not attempts whose fake
+        // throws a transport exception. Record every attempt independently.
+        $f['attempts'] = (object) ['hold' => 0, 'terminal' => [], 'status' => 0];
+        Http::fake(function (ClientRequest $request) use ($f, $path, $receipt, $loseReceipt, $localFailure) {
+            if ($request->method() === 'GET') {
+                $f['attempts']->status++;
+                return Http::response($receipt);
+            }
+            if ($request->url() === $path) {
+                $f['attempts']->terminal[] = [
+                    'stage' => $f['repair']->refresh()->stage->value,
+                    'revision' => $f['repair']->revision,
+                    'payload' => $request->data(),
+                ];
+                if ($localFailure) {
+                    // Simulate corrupted local workflow after the remote mutation.
+                    $f['repair']->periods()->delete();
+                }
+                if ($loseReceipt) {
+                    throw new \RuntimeException('transport disconnected after mutation');
+                }
+                return Http::response($receipt);
+            }
+            $f['attempts']->hold++;
+            return Http::response($f['receipt']);
+        });
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        if ($source === 3) {
+            $f['repair']->forceFill([
+                'stage' => 3,
+                'data' => array_replace($f['repair']->data, ['stationSlot' => $f['repair']->data['slot']]),
+            ])->save();
+        }
+        RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => $source,
+            'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        return $f;
+    }
+
+    private function requestTerminalDecision(array $f, string $action): RepairRequest
+    {
+        $service = app(RepairRequestService::class);
+        return $action === 'release'
+            ? $service->transition($f['manager'], new TransitionDto($f['repair']->uuid, 3, TransitionAction::Return, 'Возвращаем в черновик'))
+            : $service->customerSlotDecision($f['customer'], new CustomerSlotDecisionDto(
+                $f['repair']->uuid, 3, ApprovalDecision::Accepted, 'Время согласовано'));
+    }
+
+    private function terminalRow(array $f): object
+    {
+        return DB::table('sto_reservation_outbox')->where('repair_request_id', $f['repair']->id)
+            ->where('revision', 4)->first();
+    }
+
+    public static function lifecycleDecisions(): array
+    {
+        return [
+            'release to draft' => ['release', 1, 0, 'RELEASED', false],
+            'accept reserved time' => ['confirm', 3, 4, 'CONFIRMED', false],
+            'confirm via status after lost response' => ['confirm', 3, 4, 'CONFIRMED', true],
+        ];
+    }
+
+    #[DataProvider('lifecycleDecisions')]
+    public function test_terminal_decision_waits_for_receipt_and_finishes_normal_workflow(
+        string $action, int $source, int $target, string $remoteState, bool $loseReceipt,
+    ): void {
+        $f = $this->terminalFixture($action, $loseReceipt);
+        $saved = $this->requestTerminalDecision($f, $action);
+        $row = $this->terminalRow($f);
+        $actor = $action === 'release' ? $f['manager'] : $f['customer'];
+        $this->assertSame($source, $saved->stage->value);
+        $this->assertSame(4, $saved->revision);
+        $this->assertSame('pending', $row->status);
+        $this->assertSame($actor->id, json_decode($row->transition_intent, true)['actorId']);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame('pending', $this->outbox()->terminalTransitionSnapshot($saved)['status']);
+        $this->assertSame(0, $saved->approvals()->count());
+        $this->assertSame(1, $saved->events()->where('action', 'sto_reservation_transition_pending')->count());
+        Http::assertSentCount(1); // only the original hold
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW',
+            fn () => app(RepairRequestService::class)->mutate(UserDto::fromUserModel($actor), $saved->uuid, 4, 'patch', static fn () => []));
+
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        $saved->refresh();
+        $row = $this->terminalRow($f);
+        $this->assertSame($target, $saved->stage->value);
+        $this->assertSame(5, $saved->revision);
+        $this->assertSame($remoteState, $this->binding($f)->remote_state);
+        $this->assertSame('delivered', $row->status);
+        $this->assertSame($loseReceipt ? 'status' : 'command', $row->resolution);
+        $this->assertNull($this->outbox()->terminalTransitionSnapshot($saved));
+        $this->assertSame(1, $saved->approvals()->count());
+        $approval = $saved->approvals()->firstOrFail();
+        $this->assertSame($actor->id, $approval->actor_id);
+        $this->assertSame(json_decode($row->transition_intent, true)['comment'], $approval->comment);
+        $this->assertSame(1, $saved->periods()->whereNull('exited_at')->where('stage', $target)->count());
+        $this->assertSame(2, $saved->events()->count());
+        $this->assertSame(1, $f['attempts']->hold);
+        $this->assertCount(1, $f['attempts']->terminal);
+        $this->assertSame($loseReceipt ? 1 : 0, $f['attempts']->status);
+        $attempt = $f['attempts']->terminal[0];
+        $this->assertSame($source, $attempt['stage']);
+        $this->assertSame(4, $attempt['revision']);
+        $this->assertSame($row->command_id, $attempt['payload']['commandId']);
+        $this->assertSame(4, $attempt['payload']['revision']);
+        $this->assertArrayNotHasKey('comment', $attempt['payload']);
+        $this->assertArrayNotHasKey('actorId', $attempt['payload']);
+        // Hold + terminal response, or hold + reconciliation response.
+        Http::assertSentCount(2);
+    }
+
+    public function test_local_workflow_failure_preserves_verified_terminal_receipt_and_fences_request(): void
+    {
+        $f = $this->terminalFixture('release', localFailure: true);
+        $this->requestTerminalDecision($f, 'release');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $row = $this->terminalRow($f);
+        $this->assertSame('RELEASED', $this->binding($f)->remote_state);
+        $this->assertSame('RELEASED', json_decode($row->receipt, true)['state']);
+        $this->assertSame('needs_review', $row->status);
+        $this->assertSame('local_transition_failed', $row->last_error_code);
+        $this->assertNull($row->delivered_at);
+        $saved = $f['repair']->refresh();
+        $this->assertSame(1, $saved->stage->value);
+        $this->assertSame(4, $saved->revision);
+        $this->assertSame(0, $saved->approvals()->count());
+        $this->assertSame('needs_review', $this->outbox()->terminalTransitionSnapshot($saved)['status']);
+        $this->expectConflict('STO_RESERVATION_PENDING_OR_REVIEW', fn () => $this->outbox()->assertRequestMutable($saved));
+        $this->assertSame(0, $this->outbox()->deliverDue());
+        Http::assertSentCount(2);
+    }
+
+    public function test_revoked_actor_cannot_send_saved_terminal_decision(): void
+    {
+        $f = $this->terminalFixture('confirm');
+        $this->requestTerminalDecision($f, 'confirm');
+        $f['customer']->forceFill(['active' => false])->save();
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->terminalRow($f)->status);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+        Http::assertSentCount(1);
+    }
+
+    public function test_tampered_local_terminal_intent_is_not_delivered(): void
+    {
+        $f = $this->terminalFixture('release');
+        $this->requestTerminalDecision($f, 'release');
+        $row = $this->terminalRow($f);
+        $intent = json_decode($row->transition_intent, true);
+        $intent['comment'] = 'another decision';
+        DB::table('sto_reservation_outbox')->where('command_id', $row->command_id)
+            ->update(['transition_intent' => json_encode($intent)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('invalid_saved_command', $this->terminalRow($f)->last_error_code);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        Http::assertSentCount(1);
+    }
+
+    public function test_manager_return_for_station_changes_keeps_hold_without_terminal_command(): void
+    {
+        $f = $this->terminalFixture('release');
+        $f['repair']->forceFill(['review_context' => 'station_changes'])->save();
+        $saved = $this->requestTerminalDecision($f, 'release');
+        $this->assertSame(2, $saved->stage->value);
+        $this->assertSame(4, $saved->revision);
+        $this->assertSame('HELD', $this->binding($f)->remote_state);
+        $this->assertNull($this->outbox()->terminalTransitionSnapshot($saved));
+        $this->assertSame(1, DB::table('sto_reservation_outbox')->where('repair_request_id', $saved->id)->count());
+        Http::assertSentCount(1);
+    }
+
+    public function test_customer_http_202_then_get_observes_normal_confirmed_transition(): void
+    {
+        $f = $this->terminalFixture('confirm');
+        $url = '/api/requests/'.$f['repair']->uuid;
+        $this->actingAs($f['customer']);
+        $this->postJson($url.'/customer-slot-decision', [
+            'revision' => 3, 'decision' => ApprovalDecision::Accepted->value, 'comment' => 'Время согласовано',
+        ])->assertStatus(202)
+            ->assertJsonPath('request.stage', 3)
+            ->assertJsonPath('request.revision', 4)
+            ->assertJsonPath('request.stoReservationTransition.status', 'pending')
+            ->assertJsonPath('request.stoReservationTransition.targetStage', 4);
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stoReservationTransition.status', 'pending');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stage', 4)
+            ->assertJsonPath('request.revision', 5)->assertJsonPath('request.stoReservationTransition', null);
     }
 }
