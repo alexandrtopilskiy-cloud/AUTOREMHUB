@@ -2,6 +2,8 @@
 import { computed, onMounted, ref } from 'vue';
 import FormAlert from "../../components/FormAlert.vue";
 import ConfirmedDateTimeInput from '../../components/ConfirmedDateTimeInput.vue';
+import StoTimeRoutePicker from './StoTimeRoutePicker.vue';
+import { stoTimeRebookMode } from '../../api/stoScheduling.js';
 import { formatDateTime } from '../../data/permissions.js';
 import { VISIT_TIME_END, VISIT_TIME_START } from '../../data/schedule.js';
 
@@ -49,6 +51,8 @@ const emit = defineEmits(['close']);
 const dialog = ref(null);
 const comment = ref('');
 const proposedSlot = ref('');
+const selectedRoute = ref(null);
+const timeMode = computed(() => stoTimeRebookMode(props.request));
 const error = ref('');
 
 const reviewingManagerChanges = computed(
@@ -80,7 +84,8 @@ const copy = computed(() => {
 const canSubmit = computed(
   () =>
     !props.busy
-    && (props.decision !== 'rescheduled' || proposedSlot.value !== '')
+    && (props.decision !== 'rescheduled' || (timeMode.value === 'legacy' && proposedSlot.value !== '')
+      || (timeMode.value === 'select' && selectedRoute.value !== null))
     && (props.decision !== 'declined' || comment.value.trim() !== ''),
 );
 
@@ -89,10 +94,13 @@ function close() {
 }
 
 async function submit() {
+  if (!canSubmit.value) return;
   error.value = '';
 
   try {
-    await props.perform('stationDecision', props.decision, {
+    if (props.decision === 'rescheduled' && timeMode.value === 'select') {
+      await props.perform('stoTimeRebook', selectedRoute.value.preview, selectedRoute.value.selectionKey, comment.value);
+    } else await props.perform('stationDecision', props.decision, {
       comment: comment.value,
       ...(props.decision === 'rescheduled'
         ? { stationSlot: proposedSlot.value }
@@ -125,13 +133,21 @@ onMounted(() => {
         Запрошенная дата и время визита: {{ formatDateTime(request.slot) || 'Не указаны' }}
       </p>
       <ConfirmedDateTimeInput
-        v-if="decision === 'rescheduled'"
+        v-if="decision === 'rescheduled' && timeMode === 'legacy'"
         v-model="proposedSlot"
         title="Новое время визита"
         :disabled="busy"
         :min-time="VISIT_TIME_START"
         :max-time="VISIT_TIME_END"
       />
+
+      <StoTimeRoutePicker
+        v-else-if="decision === 'rescheduled' && timeMode === 'select'"
+        v-model="selectedRoute"
+        :request="request"
+        :busy="busy"
+      />
+      <FormAlert v-else-if="decision === 'rescheduled'">Перенос времени недоступен. Закройте окно и обновите заявку.</FormAlert>
 
       <label>
         {{ decision === 'declined' ? 'Причина отказа (обязательно)' : 'Комментарий к решению (необязательно)' }}

@@ -1,11 +1,13 @@
 <script>
 import ConfirmedDateTimeInput from "../../components/ConfirmedDateTimeInput.vue";
 import FormAlert from "../../components/FormAlert.vue";
+import StoTimeRoutePicker from "./StoTimeRoutePicker.vue";
+import { stoTimeRebookMode } from "../../api/stoScheduling.js";
 import { VISIT_TIME_END, VISIT_TIME_START } from "../../data/schedule.js";
 
 export default {
     name: "CustomerSlotDecisionDialog",
-    components: { FormAlert, ConfirmedDateTimeInput },
+    components: { FormAlert, ConfirmedDateTimeInput, StoTimeRoutePicker },
     props: {
         request: {
             type: Object,
@@ -24,11 +26,19 @@ export default {
     data() {
         return {
             slot: "",
+            selectedRoute: null,
             comment: "",
             error: "",
             visitTimeStart: VISIT_TIME_START,
             visitTimeEnd: VISIT_TIME_END,
         };
+    },
+    computed: {
+        timeMode() { return stoTimeRebookMode(this.request); },
+        canSubmit() {
+            return !this.busy && ((this.timeMode === 'legacy' && !!this.slot)
+                || (this.timeMode === 'select' && this.selectedRoute !== null));
+        },
     },
     mounted() {
         this.$refs.dialog?.showModal();
@@ -38,7 +48,7 @@ export default {
             this.$emit("close");
         },
         async submit() {
-            if (!this.slot) {
+            if (!this.canSubmit) {
                 this.error = "Выберите другую дату и время";
                 return;
             }
@@ -46,7 +56,9 @@ export default {
             this.error = "";
 
             try {
-                await this.perform("customerSlotDecision", "rescheduled", {
+                if (this.timeMode === "select") {
+                    await this.perform("stoTimeRebook", this.selectedRoute.preview, this.selectedRoute.selectionKey, this.comment);
+                } else await this.perform("customerSlotDecision", "rescheduled", {
                     slot: this.slot,
                     comment: this.comment,
                 });
@@ -71,12 +83,16 @@ export default {
             <p>{{ request.number }}</p>
 
             <ConfirmedDateTimeInput
+                v-if="timeMode === 'legacy'"
                 v-model="slot"
                 title="Желаемая дата и время визита"
                 :disabled="busy"
                 :min-time="visitTimeStart"
                 :max-time="visitTimeEnd"
             />
+
+            <StoTimeRoutePicker v-else-if="timeMode === 'select'" v-model="selectedRoute" :request="request" :busy="busy" />
+            <FormAlert v-else>Перенос времени недоступен. Закройте окно и обновите заявку.</FormAlert>
 
             <label>
                 Комментарий (необязательно)
@@ -93,7 +109,7 @@ export default {
                 >
                     Отмена
                 </button>
-                <button class="primary-btn" :disabled="busy || !slot">
+                <button class="primary-btn" :disabled="!canSubmit">
                     Отправить на повторное согласование в УК
                 </button>
             </div>

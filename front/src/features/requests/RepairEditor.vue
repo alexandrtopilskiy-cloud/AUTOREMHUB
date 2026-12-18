@@ -64,6 +64,7 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  stoTimeSubmission: { type: Object, default: null },
   dirty: {
     type: Boolean,
     default: false,
@@ -128,6 +129,12 @@ watch(() => props.request.revision, () => { selectedWorkKeys.value = []; selecte
 );
 
 const transitionAction = ref('');
+const stoTimeStatus = computed(() => props.request.stoReservationTransition?.kind === 'time_rebook'
+  ? props.request.stoReservationTransition.status : props.stoTimeSubmission?.status || '');
+const stoTimeFenced = computed(() => !!stoTimeStatus.value);
+async function refreshStoTime() {
+  try { await props.perform('refreshStoTime'); } catch { /* родитель отображает ошибку */ }
+}
 const stationDecision = ref('');
 const customerSlotDialog = ref(false);
 const conclusion = ref('');
@@ -1138,7 +1145,7 @@ function closeTransition() {
 }
 
 async function openStationDecision(decision) {
-  if (props.dirty) {
+  if (props.dirty || stoTimeFenced.value) {
     return;
   }
 
@@ -1157,7 +1164,7 @@ function closeStationDecision() {
 }
 
 async function acceptStationSlot() {
-  if (props.dirty) {
+  if (props.dirty || stoTimeFenced.value) {
     return;
   }
 
@@ -1197,6 +1204,19 @@ onMounted(() => {
       <p v-if="request.overdueSeconds" class="overdue zr-head-overdue">
         Превышение планового срока: {{ duration(request.overdueSeconds) }}
       </p>
+    </div>
+
+    <div v-if="stoTimeFenced" class="manager-parts-banner" role="status">
+      <span v-if="stoTimeStatus === 'needs_review'">
+        <strong>Требуется сверка переноса времени СТО.</strong> Заявка заблокирована до устранения расхождения.
+      </span>
+      <span v-else-if="stoTimeStatus === 'unknown'">
+        <strong>Результат переноса неизвестен.</strong> Обновите заявку перед повторным выбором времени.
+      </span>
+      <span v-else>
+        <strong>Перенос времени СТО обрабатывается.</strong> Действующее время и этап сохраняются до подтверждения.
+      </span>
+      <button type="button" class="ghost-btn" :disabled="busy" @click="refreshStoTime">Обновить состояние</button>
     </div>
 
     <!-- Вкладки ЗР: стартовая вкладка зависит от этапа -->
@@ -1997,13 +2017,13 @@ onMounted(() => {
           <button
             type="button"
             class="office-action ghost-btn"
-            :disabled="busy || !dirty"
+            :disabled="busy || stoTimeFenced || !dirty"
             @click="$emit('save')"
            title="Сохранить" aria-label="Сохранить"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h12l4 4v14H3V3h2z M7 3v7h10V3 M7 21v-7h10v7" /></svg></button>
           <button
             type="button"
             class="office-action ghost-btn"
-            :disabled="busy"
+            :disabled="busy || stoTimeFenced"
             @click="$emit('save-and-exit')"
            title="Сохранить и выйти" aria-label="Сохранить и выйти"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3h11v6H7V3 M3 3v18h11 M15 12h7m-3-3 3 3-3 3" /></svg></button>
           <button
