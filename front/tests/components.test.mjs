@@ -168,6 +168,7 @@ test("Options API component rendering and interactive methods", async (context) 
                 const current = {
                     ...request(),
                     stage: 1,
+                    stoStageOneTiming: {mode: 'legacy', state: 'none'},
                     vehicleId: "car",
                     vehicle: "Lada Vesta",
                     vin: "XTA00000000000001",
@@ -2128,6 +2129,28 @@ test("existing time decision dialogs distinguish legacy, exact selection and blo
                     assert.doesNotMatch(html, /Найти свободное время/);
                 }
             }
+        }
+    } finally { await server.close(); }
+});
+
+
+test("manager scheduling shows exact STO controls only for explicit select mode", async () => {
+    const server = await createServer({
+        root, server: {middlewareMode: true, hmr: false, watch: null},
+        appType: "custom", optimizeDeps: {noDiscovery: true, include: []}, logLevel: "error",
+    });
+    try {
+        const {default: RepairEditor} = await server.ssrLoadModule("/src/features/requests/RepairEditor.vue");
+        for (const [mode, state] of [["select","none"],["select","held"],["legacy","none"],["blocked","pending"]]) {
+            const row = {...request(), stage:1, stoStageOneTiming:{mode,state},
+                works:[{id:"work1",name:"ТО",qty:2,normHours:8}]};
+            const html = await renderToString(createSSRApp(RepairEditor, {request:row,user:{role:"manager"},records:[],references,busy:false,perform:async()=>{}}));
+            if (mode === "select") {
+                assert.match(html,/Найти свободное время/);
+                if (state === "none") assert.match(html,/Зарезервировать время/);
+                else assert.match(html,/Перенести резерв/);
+            } else assert.doesNotMatch(html,/Найти свободное время/);
+            if (state === "pending") assert.match(html,/Перенос времени СТО обрабатывается/);
         }
     } finally { await server.close(); }
 });

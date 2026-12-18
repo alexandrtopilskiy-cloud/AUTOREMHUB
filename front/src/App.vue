@@ -170,7 +170,9 @@ export default {
             );
 
             return { ...this.current, permissions,
-                ...(this.store.stoTimeFenced(this.current.id) ? {stoTimeRebookMode: 'blocked'} : {}),
+                ...(this.store.stoTimeFenced(this.current.id) ? {stoTimeRebookMode: 'blocked',
+                    ...(this.current.stoStageOneTiming ? {stoStageOneTiming: {...this.current.stoStageOneTiming, mode: 'blocked'}} : {}),
+                } : {}),
             };
         },
         activeRecordView() {
@@ -1700,7 +1702,7 @@ export default {
                 if (method === 'stoTimeRebook') {
                     if (this.active?.lockDenied) throw new Error('Заявка открыта без права изменения.');
                     const receipt = await this.store.submitStoTime(key, ...args);
-                    if (receipt) this.notify('Запрос переноса времени принят. Проверяется состояние резерва СТО.');
+                    if (receipt) this.notify('Запрос времени принят. Проверяется состояние резерва СТО.');
                     return receipt;
                 }
                 if (method === 'refreshStoTime') return await this.store.refreshStoTime(key);

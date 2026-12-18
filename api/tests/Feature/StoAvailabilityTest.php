@@ -245,6 +245,8 @@ final class StoAvailabilityTest extends TestCase
                 ]);
             },
         ]);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'select', 'state' => 'none']);
         $key = $this->option($f);
         $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/D', $key);
         $requestBody = $f['payload'] + ['selectionKey' => $key];
@@ -252,6 +254,8 @@ final class StoAvailabilityTest extends TestCase
             ->assertStatus(202)->assertJsonPath('state', 'pending')->assertJsonPath('revision', 4)
             ->assertJsonPath('selectedRoute.start', $peer['routes'][0]['start']);
         $id = $selection->json('commandId');
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'blocked', 'state' => 'pending']);
         $this->assertNotEmpty($id);
         $this->assertStringNotContainsString('should-not-leak', $selection->getContent());
 
@@ -284,6 +288,8 @@ final class StoAvailabilityTest extends TestCase
         $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')
             ->assertJsonPath('remoteState', 'HELD')->assertJsonPath('remoteRevision', 4)
             ->assertJsonPath('route.start', $peer['routes'][0]['start']);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'select', 'state' => 'held']);
         app(StoReservationOutbox::class)->assertTransitionReady($repair, RepairStage::StationApproval);
         // Actual route end, not the legacy norm-hour approximation (8 hours x 2).
         app(RepairRequestService::class)->recalculatePlannedCompletion($repair);
@@ -293,6 +299,8 @@ final class StoAvailabilityTest extends TestCase
 
         config(['sto_integration.reservation_flow' => false, 'sto_integration.reservation_worker' => false]);
         $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held')->assertJsonPath('enabled', false);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'blocked', 'state' => 'held']);
     }
 
     public function test_disabled_selection_and_connected_forward_gate_do_not_silently_fall_back(): void
@@ -318,6 +326,18 @@ final class StoAvailabilityTest extends TestCase
         app(StoReservationOutbox::class)->assertTransitionReady($g['repair'], RepairStage::StationApproval);
         $this->assertSame(0, DB::table('sto_reservation_outbox')->count());
         Http::assertNothingSent();
+    }
+
+    public function test_stage_one_ui_mode_keeps_legacy_and_limits_projection_to_authorized_manager(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture(false);
+        $url = '/api/requests/'.$f['repair']->uuid;
+        Sanctum::actingAs($f['manager']);
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'legacy', 'state' => 'none']);
+        Sanctum::actingAs($f['customer']);
+        $this->getJson($url)->assertOk()->assertJsonPath('request.stoStageOneTiming', null);
     }
 
     public function test_selection_and_status_are_manager_and_tenant_scoped(): void
