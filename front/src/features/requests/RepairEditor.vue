@@ -169,6 +169,22 @@ async function routeAtDesiredTime(confirmDeclinedStation) {
   } finally { routingBusy.value = false; }
 }
 const stoTimeFenced = computed(() => !!stoTimeStatus.value);
+const stoProductionPending = computed(() => props.request.stoProduction?.status === 'pending');
+const stoProductionBlocked = computed(() => stoProductionPending.value && [6, 7].includes(props.request.stage));
+const productionDiagnostic = computed(() => ({
+  manager_required: 'Назначьте ответственного менеджера в записи STO.ARH.',
+  mechanic_time_required: 'Укажите механиков и фактическое время в записи STO.ARH.',
+  part_mapping_required: 'Сопоставьте запчасти СТО с номенклатурой в записи STO.ARH.',
+  invalid_part_mapping: 'Проверьте номенклатуру и единицы измерения в STO.ARH.',
+  invalid_mechanic: 'Проверьте действующих механиков в STO.ARH.',
+  invalid_manager: 'Проверьте действующего менеджера в STO.ARH.',
+  amount_mismatch: 'Сумма заявки не совпадает с суммой строк. Требуется сверка.',
+  order_validation_failed: 'STO.ARH не смог провести ЗН по штатным правилам. Требуется сверка.',
+  invalid_acceptance_time: 'Требуется сверка даты приёмки автомобиля.',
+  invalid_work_amount: 'Требуется сверка нормы и суммы работ.',
+  invalid_part_amount: 'Требуется сверка стоимости запчастей.',
+  missing_vehicle_details: 'Требуется сверка автомобиля в STO.ARH.',
+}[props.request.stoProduction?.error] ?? (props.request.stoProduction?.error ? 'Не получено подтверждение STO.ARH. Повтор выполняется автоматически.' : 'Синхронизация выполняется автоматически.')));
 async function refreshStoTime() {
   try { await props.perform('refreshStoTime'); } catch { /* родитель отображает ошибку */ }
 }
@@ -1269,6 +1285,14 @@ onMounted(() => {
       <button type="button" class="ghost-btn" :disabled="busy" @click="refreshStoTime">Обновить состояние</button>
     </div>
 
+    <div v-if="stoProductionPending" class="manager-parts-banner" role="status">
+      <span><strong>{{ request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда STO.ARH.' : 'Производственный статус STO.ARH синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
+      <button type="button" class="ghost-btn" :disabled="busy || dirty" @click="refreshStoTime">Обновить состояние</button>
+    </div>
+    <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner" role="status">
+      <strong>Заказ-наряд в STO.ARH проведён.</strong>
+    </div>
+
     <!-- Вкладки ЗР: стартовая вкладка зависит от этапа -->
     <nav class="zr-tabs" role="tablist" aria-label="Разделы заявки">
       <button
@@ -2218,7 +2242,7 @@ onMounted(() => {
               ? routeActionTitle
               : 'Далее по маршруту'
           "
-          :disabled="busy || stoTimeFenced || dirty || stageOneBlocked || routingBusy || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
+          :disabled="busy || stoTimeFenced || dirty || stageOneBlocked || routingBusy || advanceBlockedByWorkChange || advanceBlockedByNoWorks || stoProductionBlocked"
           @click="openNext"
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>

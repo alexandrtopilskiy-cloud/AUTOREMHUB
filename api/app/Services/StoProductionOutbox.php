@@ -1,0 +1,212 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Enums\RepairStage;
+use App\Exceptions\ApiException;
+use App\Models\RepairRequest;
+use App\Models\StoIntegration;
+use App\Support\AgentDiscount;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+/**
+ * Independent journal for production projection. ARH owns the actual handover;
+ * accounting confirmation is asynchronous, durable, ordered and idempotent.
+ */
+final class StoProductionOutbox
+{
+    private const TABLE = 'sto_production_outbox';
+
+    public function __construct(private readonly StoIntegrationApiClient $client) {}
+
+    private function binding(RepairRequest $request): ?object
+    {
+        return DB::table('sto_request_reservations')
+            ->where('tenant_id', $request->tenant_id)
+            ->where('repair_request_id', $request->id)
+            ->where('station_id', $request->assigned_station_id)
+            ->where('remote_state', 'CONFIRMED')
+            ->whereNotNull('remote_reservation_id')->orderByDesc('id')->first();
+    }
+
+    private function latest(RepairRequest $request): ?object
+    {
+        return DB::table(self::TABLE)->where('tenant_id', $request->tenant_id)
+            ->where('repair_request_id', $request->id)->orderByDesc('id')->first();
+    }
+
+    private function conflict(string $code, string $message): never
+    {
+        throw new ApiException(409, $code, $message);
+    }
+
+    /** Called under the request lock before saving a workflow change. */
+    public function assertTransition(RepairRequest $request, RepairStage $from): void
+    {
+        $to = $request->stage->value;
+        if ($from->value < 6 || $from->value === $to) {
+            return;
+        }
+        $latest = $this->latest($request);
+        if ($from->value >= 7 && $to < 7 && (int) ($latest?->stage ?? 0) === 7) {
+            $this->conflict('STO_PRODUCTION_RETURN_REQUIRED', 'Заказ-наряд передан в STO.ARH. Возврат требует отдельной процедуры корректировки.');
+        }
+        if ($from->value === 7 && $to > 7 && $latest && (int) $latest->stage === 7 && $latest->status !== 'delivered') {
+            $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается проведение заказ-наряда в STO.ARH. Проверьте производственный учёт и обновите заявку.');
+        }
+        if ($from->value === 6 && $to === 7 && $latest && !config('sto_integration.production_flow')) {
+            $this->conflict('STO_PRODUCTION_DISABLED', 'Производственная интеграция выключена. Включите её для завершения заявки.');
+        }
+        if ($from->value === 6 && $to === 7 && config('sto_integration.production_flow') && $this->binding($request)) {
+            if (!$latest || (int) $latest->stage !== 6 || $latest->status !== 'delivered') {
+                $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается синхронизация готовности автомобиля со STO.ARH. Обновите заявку.');
+            }
+        }
+    }
+
+    private static function money(float|string|int $value): int
+    {
+        return (int) round((float) $value * 100);
+    }
+
+    public static function snapshot(RepairRequest $request): array
+    {
+        // Reload relations: mutations can replace line rows and parts in this transaction.
+        $request->load(['workLines', 'parts', 'stationRecord']);
+        $works = $request->workLines->sortBy('id')->values()->map(static function ($work): array {
+            $fields = AgentDiscount::workFields($work);
+            $gross = $work->line_amount ?? ($work->price !== null ? bcadd(bcmul((string) $work->quantity, (string) $work->price, 5), '0.005', 2) : null);
+            $amount = $fields['stationAmount'] ?? $gross;
+            return [
+                'operationId' => (string) $work->uuid, 'name' => (string) $work->name,
+                'normHours' => (string) ($work->norm_hours ?? '0.000'), 'quantity' => (string) $work->quantity,
+                'hourlyRate' => $work->hourly_rate === null ? null : self::money($work->hourly_rate),
+                'amount' => $amount === null ? null : self::money($amount),
+            ];
+        })->all();
+        $awaits = $request->awaitsManagerParts();
+        $parts = $request->parts->sortBy('id')->values()->map(static function ($part) use ($awaits): ?array {
+            $quantity = bcsub((string) $part->quantity, (string) $part->returned_quantity, 3);
+            if (bccomp($quantity, '0', 3) <= 0) {
+                return null;
+            }
+            $fromManager = (bool) $part->from_manager || $awaits;
+            $gross = bcadd(bcmul($quantity, (string) $part->price, 5), '0.005', 2);
+            $fields = AgentDiscount::partFields($part);
+            return [
+                'lineId' => (string) $part->uuid, 'name' => (string) $part->name,
+                'article' => (string) $part->article, 'brand' => (string) $part->manufacturer_snapshot,
+                'unit' => (string) $part->unit, 'quantity' => $quantity,
+                'price' => self::money($part->price), 'amount' => $fromManager ? 0 : self::money($fields['stationAmount'] ?? $gross),
+                'fromManager' => $fromManager,
+            ];
+        })->filter()->values()->all();
+        $accepted = $request->periods()->where('stage', 5)->orderBy('entered_at')->value('entered_at');
+        $mileage = (string) ($request->data['mileage'] ?? '');
+        return [
+            'requestNumber' => (string) $request->number,
+            'partsFromManager' => (bool) $request->parts_from_manager,
+            'amount' => self::money(AgentDiscount::summary($request)['stationAmount']),
+            'acceptedAt' => $accepted === null ? null : \Illuminate\Support\Carbon::parse($accepted)->toISOString(),
+            'mileage' => preg_match('/^\d{1,9}$/D', $mileage) ? (int) $mileage : null,
+            'works' => $works, 'parts' => $parts,
+        ];
+    }
+
+    /** No network here. Called after all normal mutation effects, same transaction. */
+    public function enqueue(RepairRequest $request, RepairStage $from): void
+    {
+        $stage = $request->stage->value;
+        if (!config('sto_integration.production_flow') || $stage < 4 || $stage > 7 || ($stage === 7 && $from->value !== 6)) {
+            return;
+        }
+        $binding = $this->binding($request);
+        if (!$binding) {
+            return; // Unconnected and pre-integration legacy requests retain their original workflow.
+        }
+        $snapshot = self::snapshot($request);
+        $previous = $this->latest($request);
+        if ($stage === 7 && (!$previous || (int) $previous->stage !== 6 || json_decode($previous->payload, true, 64, JSON_THROW_ON_ERROR)['snapshot'] !== $snapshot)) {
+            $this->conflict('STO_PRODUCTION_STALE_ESTIMATE', 'Состав заявки изменился после синхронизации. Сохраните изменения на этапе готовности и дождитесь сверки STO.ARH.');
+        }
+        if ($previous && (int) $previous->stage === $stage && json_decode($previous->payload, true, 64, JSON_THROW_ON_ERROR)['snapshot'] === $snapshot) {
+            return;
+        }
+        $command = (string) Str::uuid();
+        $payload = [
+            'connectionId' => $binding->connection_id, 'requestId' => $request->uuid,
+            'commandId' => $command, 'revision' => (int) $request->revision, 'stage' => $stage,
+            'occurredAt' => now()->toISOString(), 'snapshot' => $snapshot,
+        ];
+        DB::table(self::TABLE)->insert([
+            'tenant_id' => $request->tenant_id, 'repair_request_id' => $request->id, 'binding_id' => $binding->id,
+            'command_id' => $command, 'revision' => $request->revision, 'stage' => $stage,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'status' => 'pending', 'next_attempt_at' => now(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    }
+
+    public function status(RepairRequest $request): ?array
+    {
+        $row = $this->latest($request);
+        if (!$row) {
+            return null;
+        }
+        $oldest = DB::table(self::TABLE)->where('binding_id', $row->binding_id)->where('status', 'pending')->orderBy('revision')->first();
+        return [
+            'stage' => (int) $row->stage, 'status' => $oldest ? 'pending' : $row->status,
+            'error' => $oldest?->last_error_code, 'orderId' => $row->order_id,
+        ];
+    }
+
+    public function deliverDue(): void
+    {
+        if (!config('sto_integration.production_flow')) {
+            return;
+        }
+        $rows = DB::table(self::TABLE.' as p')->select('p.*')
+            ->where('p.status', 'pending')->where('p.next_attempt_at', '<=', now())
+            ->whereNotExists(function ($query): void {
+                $query->selectRaw('1')->from(self::TABLE.' as earlier')
+                    ->whereColumn('earlier.binding_id', 'p.binding_id')->whereColumn('earlier.revision', '<', 'p.revision')
+                    ->where('earlier.status', 'pending');
+            })->orderBy('p.id')->limit(20)->get();
+        foreach ($rows as $row) {
+            $error = 'transport_failure';
+            $orderId = null;
+            $ok = false;
+            try {
+                $binding = DB::table('sto_request_reservations')->where('id', $row->binding_id)
+                    ->where('tenant_id', $row->tenant_id)->where('repair_request_id', $row->repair_request_id)
+                    ->where('remote_state', 'CONFIRMED')->first();
+                $connection = $binding ? StoIntegration::query()->where('tenant_id', $row->tenant_id)
+                    ->where('connection_id', $binding->connection_id)->where('active', true)
+                    ->whereNull('revoked_at')->whereNull('cancelling_at')->first() : null;
+                if (!$connection || !$binding || !is_string($connection->outgoing_token)) {
+                    $error = 'connection_unavailable';
+                } else {
+                    $payload = json_decode($row->payload, true, 64, JSON_THROW_ON_ERROR);
+                    $result = $this->client->productionCommand($connection->outgoing_token, $binding->remote_reservation_id, $payload);
+                    $ok = $result['ok'];
+                    $error = $result['error'] ?? null;
+                    $orderId = $result['orderId'] ?? null;
+                }
+            } catch (\Throwable) {
+                // Transport may fail after commit: keep the exact immutable command ID.
+                $error = 'transport_failure';
+            }
+            DB::table(self::TABLE)->where('id', $row->id)->where('status', 'pending')->update([
+                'status' => $ok ? 'delivered' : 'pending',
+                'attempts' => DB::raw('attempts + 1'),
+                'last_error_code' => $ok ? null : $error,
+                'order_id' => $ok ? $orderId : null,
+                'delivered_at' => $ok ? now() : null,
+                'next_attempt_at' => $ok ? null : now()->addMinute(),
+                'updated_at' => now(),
+            ]);
+        }
+    }
+}

@@ -243,6 +243,7 @@ final class RepairRequestService
             $from = $req->stage;
             $result = $change($req) ?? [];
             $reservationOutbox->assertMutationResult($req, $from);
+            app(StoProductionOutbox::class)->assertTransition($req, $from);
 
             $req->revision++;
             $req->save();
@@ -261,6 +262,8 @@ final class RepairRequestService
                 ($result['after'])($event);
             }
 
+            $req->refresh();
+            app(StoProductionOutbox::class)->enqueue($req, $from);
             return $req->refresh();
         }, self::DB_DEADLOCK_RETRIES);
     }
