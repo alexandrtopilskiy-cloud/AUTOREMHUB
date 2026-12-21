@@ -219,3 +219,9 @@ This increment makes no peer writes, no automatic retry/release/reset, no new en
 - CI tests cover automatic deps, same route changed plan, missing/cyclic configuration, tenant isolation, transitive dependency across duplicate saved lines and all existing reservation regressions.
 
 See [paired alpha acceptance](int-03-alpha-acceptance.md) for preflight, verification, stopping conditions and evidence. Alpha participants are all existing ARH/STO.ARH account holders, not a specially recruited group.
+
+## INT-04.3: ordinary manager routing using saved norms
+
+The permanent stage-1 scheduling card and manual durations/dependencies are superseded. ARH calculates each initial operation as ceil(saved norm hours × quantity × 60); STO keeps 15-minute rounding **per operation** (12+12+6 consumes 45 reserved minutes). Configured dependencies are authoritative; otherwise use a sequential chain in saved row ID order. Existing verified holds retain their historical plan; incompatible changed plans must reconcile rather than silently overwrite capacity.
+
+The manager uses the existing desired visit field and normal advance button. The routing preview derives its seven-day forward horizon from the persisted desired visit in the service time zone. Only an exact preferred start is automatically chosen; otherwise the manager sees alternatives and must explicitly select one. The exact route is previewed again before enqueue. The local manager-advance intent records the actor, target and declined-station confirmation; stage stays 1 until the verified HELD effect is delivered. The worker consumes the original intent through the normal transition; retries/recovery reconcile the same command. Stage 2/3 reschedule and stage 3→4 confirmation keep existing contracts. Unconnected stations retain legacy UI and workflow. No STO API change.

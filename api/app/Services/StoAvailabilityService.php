@@ -14,6 +14,7 @@ use App\Models\Station;
 use App\Models\StoIntegration;
 use App\Models\User;
 use App\Models\WorkType;
+use Carbon\CarbonImmutable;
 
 final class StoAvailabilityService
 {
@@ -25,6 +26,7 @@ final class StoAvailabilityService
     /** Read-only preview for the authorized owner of stages 1–3. No lifecycle changes. */
     public function preview(User $user, string $uuid, int $revision, array $input): array
     {
+        $input = $this->routingInput($user, $uuid, $revision, $input);
         [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input);
         if ($result === null) {
             return ['state' => 'unconnected', 'revision' => $revision, 'stationId' => $snapshot['stationId']];
@@ -34,13 +36,15 @@ final class StoAvailabilityService
         $result['routes'] = array_map(static fn (array $route): array =>
             $route + ['selectionKey' => self::routeKey($route, $snapshot['payload']['operations'])], $result['routes']);
 
-        return ['state' => 'connected', 'revision' => $revision, 'stationId' => $snapshot['stationId']] + $result;
+        return ['state' => 'connected', 'revision' => $revision, 'stationId' => $snapshot['stationId']]
+            + (isset($input['preferredStart']) ? ['preferredStart' => $input['preferredStart']] : []) + $result;
     }
 
     /** Read-only fresh availability, followed by exact selection matching.
      * Return only server-derived placement, never credentials to the caller. */
     public function prepareSelection(User $user, string $uuid, int $revision, array $input, bool $forDecision = false): array
     {
+        $input = $this->routingInput($user, $uuid, $revision, $input);
         [$snapshot, $result] = $this->queryPreview($user, $uuid, $revision, $input, true, $forDecision);
         if ($result === null) {
             throw new ApiException(409, 'STO_STATION_UNCONNECTED', 'Для неподключённой СТО используется обычный выбор времени.');
@@ -58,10 +62,51 @@ final class StoAvailabilityService
      * catalog, station and work snapshot without any peer HTTP. */
     public function assertSelectionCurrent(User $user, string $uuid, int $revision, array $input, array $selection, bool $forDecision = false): void
     {
-        $current = $this->snapshot($user, $uuid, $revision, $input, true, $forDecision);
+        $current = $this->recheckSnapshot($user, $uuid, $revision, $input, true, $forDecision);
         if (!hash_equals($selection['fingerprint'], self::fingerprint($current))) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
+    }
+
+    /** Derive the horizon from the persisted desired visit, not browser time zone. */
+    private function routingInput(User $user, string $uuid, int $revision, array $input): array
+    {
+        if (!($input['routing'] ?? false)) {
+            return $input;
+        }
+        abort_unless($user->role === UserRole::Manager && $user->hasPlatformAccess()
+            && in_array('requests.manage', $user->access_rights ?? [], true), 403);
+        $request = RepairRequest::resolveFor(UserDto::fromUserModel($user), $uuid);
+        abort_unless($request->stage === RepairStage::ManagerRouting, 409);
+        if ($request->revision !== $revision) {
+            throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка изменилась. Обновите заявку.');
+        }
+        $slot = (string) ($request->data['slot'] ?? '');
+        $date = \DateTimeImmutable::createFromFormat('!Y-m-d\TH:i', $slot,
+            new \DateTimeZone((string) config('sto.service_timezone')));
+        if ($date === false || $date->format('Y-m-d\TH:i') !== $slot) {
+            throw new ApiException(422, 'STO_VISIT_TIME_REQUIRED', 'Укажите желаемое время визита.');
+        }
+        $preferred = CarbonImmutable::instance($date)->utc();
+        $startOfDay = CarbonImmutable::now('UTC')->startOfDay();
+        $from = $preferred->greaterThan($startOfDay) ? $preferred : $startOfDay;
+        $input['preferredStart'] = $preferred->format('Y-m-d\TH:i:s\Z');
+        $input['from'] = $from->format('Y-m-d\TH:i:s\Z');
+        $input['to'] = $from->addDays(7)->format('Y-m-d\TH:i:s\Z');
+        return $input;
+    }
+
+    private static function durationMinutes($line): int
+    {
+        // Fixed-scale decimal:3. Ceil fractional minutes, no float drift
+        // in the final multiplication. The contract limits a line to 1440 min.
+        $norm = (int) round((float) $line->norm_hours * 1000);
+        $quantity = (int) round((float) $line->quantity * 1000);
+        if ($norm <= 0 || $quantity <= 0 || $norm * (float) $quantity > 24000000) {
+            throw new ApiException(422, 'STO_WORK_NORM_REQUIRED', 'Проверьте положительную норму времени и кратность работы.',
+                ['operationId' => $line->uuid]);
+        }
+        return intdiv($norm * $quantity * 60 + 999999, 1000000);
     }
 
     private static function routeKey(array $route, array $operations): string
@@ -116,12 +161,30 @@ final class StoAvailabilityService
         // No DB locks are held during remote HTTP. Rebuild the entire
         // authorization/catalog snapshot, not only the connection flag.
         $freshUser = User::query()->findOrFail($user->id);
-        $after = $this->snapshot($freshUser, $uuid, $revision, $input, $forSelection, $forDecision);
+        $after = $this->recheckSnapshot($freshUser, $uuid, $revision, $input, $forSelection, $forDecision);
         if ($before !== $after) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
 
         return [$before, $result];
+    }
+
+    /** Revalidation after a valid preview must report changed local data as a
+     * conflict, even when the new snapshot cannot be built (e.g. stale
+     * duration after a quantity edit). Initial validation remains 422.
+     * Do not mask authorization, missing-request or connection errors.
+     */
+    private function recheckSnapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection, bool $forDecision): array
+    {
+        try {
+            $input = $this->routingInput($user, $uuid, $revision, $input);
+            return $this->snapshot($user, $uuid, $revision, $input, $forSelection, $forDecision);
+        } catch (ApiException $error) {
+            if ($error->status !== 422) {
+                throw $error;
+            }
+            throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
+        }
     }
 
     private function snapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection, bool $forDecision = false): array
@@ -191,12 +254,19 @@ final class StoAvailabilityService
         if ($lines->isEmpty() || $lines->count() > 50) {
             throw new ApiException(422, 'STO_PLANNING_LIMIT', 'Для планирования сохраните от 1 до 50 работ.');
         }
-        // An existing hold has an authoritative elapsed-time plan. The
-        // station/customer need not resubmit it just to change the time.
-        $submitted = $input['operations'] ?? ($replacement === null ? [] : array_map(
-            static fn (array $op): array => array_intersect_key($op, array_flip(['operationId', 'durationMinutes', 'dependsOn'])),
-            $replacement['operations'],
-        ));
+        // Initial operation lengths are derived from saved norms; existing holds retain their plan.
+        $submitted = $input['operations'] ?? null;
+        if ($submitted === null && $replacement !== null) {
+            $submitted = array_map(
+                static fn (array $op): array => array_intersect_key($op, array_flip(['operationId', 'durationMinutes', 'dependsOn'])),
+                $replacement['operations'],
+            );
+        }
+        if ($submitted === null) {
+            $submitted = $lines->map(static fn ($line): array => [
+                'operationId' => $line->uuid, 'durationMinutes' => self::durationMinutes($line), 'dependsOn' => [],
+            ])->all();
+        }
         if (!array_is_list($submitted) || count($submitted) !== $lines->count()
             || count(array_unique(array_column($submitted, 'operationId'))) !== count($submitted)) {
             throw new ApiException(422, 'STO_WORK_LINES_REQUIRED', 'Укажите длительность каждой сохранённой работы.');
@@ -220,12 +290,24 @@ final class StoAvailabilityService
         // The saved plan remains authoritative for a replacement. For a first
         // hold, configured precedence is always server-derived.
         $automatic = $replacement === null ? StoTechnologyRules::dependencies($tenantId, $codesByLine) : null;
+        if ($replacement === null && $automatic === null) {
+            $automatic = [];
+            $previous = null;
+            foreach ($lines as $line) {
+                $automatic[$line->uuid] = $previous === null ? [] : [$previous];
+                $previous = $line->uuid;
+            }
+        }
         $operations = [];
         foreach ($lines as $line) {
             $estimate = $byId[$line->uuid] ?? null;
             if ($estimate === null || !is_int($estimate['durationMinutes'])
                 || $estimate['durationMinutes'] < 1 || $estimate['durationMinutes'] > 1440) {
                 throw new ApiException(422, 'STO_WORK_LINES_REQUIRED', 'Укажите длительность каждой сохранённой работы.');
+            }
+            if (($replacement === null || ($input['routing'] ?? false)) && $estimate['durationMinutes'] !== self::durationMinutes($line)) {
+                throw new ApiException(422, 'STO_WORK_NORM_CHANGED', 'Длительность определяется сохранённой нормой времени и кратностью.',
+                    ['operationId' => $line->uuid]);
             }
             $type = $types->get($line->work_type_id);
             $deps = $estimate['dependsOn'] ?? [];
@@ -240,7 +322,7 @@ final class StoAvailabilityService
                 throw new ApiException(422, 'STO_INVALID_DEPENDENCIES', 'Некорректная последовательность работ.');
             }
             // Only authoritative server-side catalog identity goes to STO.
-            // Explicit elapsed minutes cover the whole line (including quantity).
+            // Elapsed duration covers the saved whole line (including quantity).
             $operations[] = [
                 'operationId' => $line->uuid, 'workTypeId' => (string) $type->id,
                 'groupCode' => $type->group_code, 'groupName' => $type->group_name,

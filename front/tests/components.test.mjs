@@ -2135,7 +2135,7 @@ test("existing time decision dialogs distinguish legacy, exact selection and blo
 });
 
 
-test("manager scheduling shows exact STO controls only for explicit select mode", async () => {
+test("manager scheduling uses ordinary visit field without duplicate planning block", async () => {
     const server = await createServer({
         root, server: {middlewareMode: true, hmr: false, watch: null},
         appType: "custom", optimizeDeps: {noDiscovery: true, include: []}, logLevel: "error",
@@ -2146,11 +2146,8 @@ test("manager scheduling shows exact STO controls only for explicit select mode"
             const row = {...request(), stage:1, stoStageOneTiming:{mode,state},
                 works:[{id:"work1",name:"ТО",qty:2,normHours:8}]};
             const html = await renderToString(createSSRApp(RepairEditor, {request:row,user:{role:"manager"},records:[],references,busy:false,perform:async()=>{}}));
-            if (mode === "select") {
-                assert.match(html,/Найти свободное время/);
-                if (state === "none") assert.match(html,/Зарезервировать время/);
-                else assert.match(html,/Перенести резерв/);
-            } else assert.doesNotMatch(html,/Найти свободное время/);
+            assert.doesNotMatch(html,/Найти свободное время|Зарезервировать время|После работ \(если есть технологическая зависимость\)/);
+            if (mode === "select" && state === "none") assert.match(html,/При передаче заявки время резервируется автоматически/);
             if (state === "pending") assert.match(html,/Перенос времени СТО обрабатывается/);
         }
     } finally { await server.close(); }

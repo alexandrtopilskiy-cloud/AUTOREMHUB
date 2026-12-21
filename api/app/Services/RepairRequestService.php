@@ -1588,6 +1588,17 @@ final class RepairRequestService
         );
     }
 
+    /** Validate the ordinary manager decision without mutating the workflow. */
+    public function prepareManagerAdvance(RepairRequest $req, UserDto $actor, bool $confirmDeclinedStation): array
+    {
+        abort_unless($req->stage === RepairStage::ManagerRouting && $actor->role === UserRole::Manager, 403);
+        $this->assertTransitionAllowed($req, $actor, TransitionAction::Next, '', []);
+        $this->validateNext($req);
+        $target = $this->transitionTarget($req, $req->stage, TransitionAction::Next);
+        $this->assertStationNotDeclined($req, $req->stage, $target, TransitionAction::Next, $confirmDeclinedStation);
+        return ['actorId' => $actor->userId, 'targetStage' => $target->value, 'confirmDeclinedStation' => $confirmDeclinedStation];
+    }
+
     private function handleTransition(RepairRequest $req, UserDto $userDto, TransitionDto $dto): array
     {
         $this->assertTransitionAllowed(

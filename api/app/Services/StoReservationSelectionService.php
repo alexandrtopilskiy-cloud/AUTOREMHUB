@@ -41,7 +41,10 @@ final class StoReservationSelectionService
             throw new ApiException(409, 'STO_STALE_REQUEST', 'Невозможно создать следующую ревизию заявки.');
         }
         $forDecision = ($input['decision'] ?? null) === 'rescheduled';
-        abort_if(!$forDecision && array_key_exists('comment', $input), 422);
+        $routing = (bool) ($input['routing'] ?? false);
+        abort_if(($routing && ($forDecision || $user->role !== UserRole::Manager))
+            || (!$forDecision && array_key_exists('comment', $input))
+            || (!$routing && array_key_exists('confirmDeclinedStation', $input)), 422);
         $selection = $this->availability->prepareSelection($user, $uuid, $revision, $input, $forDecision);
         $route = $selection['route'];
         $slot = CarbonImmutable::parse($route['start'])->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i');
@@ -49,7 +52,7 @@ final class StoReservationSelectionService
         $actor = UserDto::fromUserModel(User::query()->findOrFail($user->id));
 
         $saved = $this->requests->mutate($actor, $uuid, $revision, 'sto_reservation_selection',
-            function (RepairRequest $request) use ($user, $uuid, $revision, $input, $selection, $route, $slot, $forDecision, &$commandId): array {
+            function (RepairRequest $request) use ($user, $uuid, $revision, $input, $selection, $route, $slot, $forDecision, $routing, &$commandId): array {
                 $this->assertEnabled();
                 $currentUser = User::query()->findOrFail($user->id);
                 $this->availability->assertSelectionCurrent($currentUser, $uuid, $revision, $input, $selection, $forDecision);
@@ -75,11 +78,13 @@ final class StoReservationSelectionService
                 // This is the tentative plan. It becomes a verified route
                 // only after delivery; pending/review prevents advancement.
                 $request->planned_completion_at = CarbonImmutable::parse($route['end']);
+                $intent = $routing ? $this->requests->prepareManagerAdvance($request,
+                    UserDto::fromUserModel($currentUser), (bool) ($input['confirmDeclinedStation'] ?? false)) : null;
                 return [
                     'comment' => 'Выбрано время СТО; ожидается резервирование',
-                    'after' => function () use ($request, $action, $selection, $route, &$commandId): void {
+                    'after' => function () use ($request, $action, $selection, $route, $intent, &$commandId): void {
                         $commandId = $this->outbox->enqueue($request->tenant_id, $request->uuid, $request->revision,
-                            $action, $selection['availability'], $route);
+                            $action, $selection['availability'], $route, $intent);
                     },
                 ];
             });
