@@ -62,8 +62,7 @@ final class StoAvailabilityService
      * catalog, station and work snapshot without any peer HTTP. */
     public function assertSelectionCurrent(User $user, string $uuid, int $revision, array $input, array $selection, bool $forDecision = false): void
     {
-        $input = $this->routingInput($user, $uuid, $revision, $input);
-        $current = $this->snapshot($user, $uuid, $revision, $input, true, $forDecision);
+        $current = $this->recheckSnapshot($user, $uuid, $revision, $input, true, $forDecision);
         if (!hash_equals($selection['fingerprint'], self::fingerprint($current))) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
@@ -162,12 +161,30 @@ final class StoAvailabilityService
         // No DB locks are held during remote HTTP. Rebuild the entire
         // authorization/catalog snapshot, not only the connection flag.
         $freshUser = User::query()->findOrFail($user->id);
-        $after = $this->snapshot($freshUser, $uuid, $revision, $input, $forSelection, $forDecision);
+        $after = $this->recheckSnapshot($freshUser, $uuid, $revision, $input, $forSelection, $forDecision);
         if ($before !== $after) {
             throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
         }
 
         return [$before, $result];
+    }
+
+    /** Revalidation after a valid preview must report changed local data as a
+     * conflict, even when the new snapshot cannot be built (e.g. stale
+     * duration after a quantity edit). Initial validation remains 422.
+     * Do not mask authorization, missing-request or connection errors.
+     */
+    private function recheckSnapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection, bool $forDecision): array
+    {
+        try {
+            $input = $this->routingInput($user, $uuid, $revision, $input);
+            return $this->snapshot($user, $uuid, $revision, $input, $forSelection, $forDecision);
+        } catch (ApiException $error) {
+            if ($error->status !== 422) {
+                throw $error;
+            }
+            throw new ApiException(409, 'STO_STALE_PREVIEW', 'Заявка или подключение изменились. Обновите заявку.');
+        }
     }
 
     private function snapshot(User $user, string $uuid, int $revision, array $input, bool $forSelection, bool $forDecision = false): array
