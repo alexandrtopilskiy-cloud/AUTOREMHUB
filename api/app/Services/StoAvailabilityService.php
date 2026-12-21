@@ -92,17 +92,17 @@ final class StoAvailabilityService
         $from = $preferred->greaterThan($startOfDay) ? $preferred : $startOfDay;
         $input['preferredStart'] = $preferred->format('Y-m-d\TH:i:s\Z');
         $input['from'] = $from->format('Y-m-d\TH:i:s\Z');
-        $input['to'] = $from->addDays(7)->format('Y-m-d\TH:i:s\Z');
+        $input['to'] = $from->addDays(31)->format('Y-m-d\TH:i:s\Z');
         return $input;
     }
 
     private static function durationMinutes($line): int
     {
         // Fixed-scale decimal:3. Ceil fractional minutes, no float drift
-        // in the final multiplication. The contract limits a line to 1440 min.
+        // in the final multiplication. The contract limits a line to 44640 min.
         $norm = (int) round((float) $line->norm_hours * 1000);
         $quantity = (int) round((float) $line->quantity * 1000);
-        if ($norm <= 0 || $quantity <= 0 || $norm * (float) $quantity > 24000000) {
+        if ($norm <= 0 || $quantity <= 0 || $norm * (float) $quantity > 744000000) {
             throw new ApiException(422, 'STO_WORK_NORM_REQUIRED', 'Проверьте положительную норму времени и кратность работы.',
                 ['operationId' => $line->uuid]);
         }
@@ -116,7 +116,7 @@ final class StoAvailabilityService
             array_map(static fn (array $segment): array => [
                 $segment['operationId'], $segment['workplaceId'], $segment['start'], $segment['end'],
                 $segment['durationMinutes'], $segment['reservedMinutes'],
-            ], $route['segments']),
+            ] + (isset($segment['workIntervals']) ? [6 => $segment['workIntervals']] : []), $route['segments']),
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -302,7 +302,7 @@ final class StoAvailabilityService
         foreach ($lines as $line) {
             $estimate = $byId[$line->uuid] ?? null;
             if ($estimate === null || !is_int($estimate['durationMinutes'])
-                || $estimate['durationMinutes'] < 1 || $estimate['durationMinutes'] > 1440) {
+                || $estimate['durationMinutes'] < 1 || $estimate['durationMinutes'] > 44640) {
                 throw new ApiException(422, 'STO_WORK_LINES_REQUIRED', 'Укажите длительность каждой сохранённой работы.');
             }
             if (($replacement === null || ($input['routing'] ?? false)) && $estimate['durationMinutes'] !== self::durationMinutes($line)) {
