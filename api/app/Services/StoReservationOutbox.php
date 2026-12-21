@@ -22,6 +22,7 @@ use App\Models\Station;
 use App\Models\StoIntegration;
 use App\Models\WorkType;
 use App\Models\User;
+use App\Support\AgentDiscount;
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Support\Facades\DB;
@@ -681,6 +682,29 @@ final class StoReservationOutbox
      * Later lifecycle wiring must reserve a newer request revision before
      * preparing another command for an already delivered reservation.
      */
+    private function reservationDetails(RepairRequest $request): ?array
+    {
+        $vehicle = $request->vehicleRecord;
+        // Historical fixtures/requests lacking vehicle data retain the v1
+        // scheduling-only envelope; never create a fictitious vehicle.
+        if (!$vehicle || trim((string) $vehicle->make) === '' || trim((string) $vehicle->model) === ''
+            || (trim((string) $vehicle->vin) === '' && trim((string) $vehicle->plate_normalized) === '')) {
+            return null;
+        }
+        return [
+            'requestNumber' => (string) $request->number,
+            'amount' => (int) round(AgentDiscount::summary($request)['stationAmount'] * 100),
+            'vehicle' => [
+                'id' => $vehicle->uuid, 'make' => (string) $vehicle->make, 'model' => (string) $vehicle->model,
+                'vin' => (string) $vehicle->vin, 'plate' => (string) $vehicle->plate_normalized, 'year' => $vehicle->year,
+            ],
+            'works' => $request->workLines()->orderBy('id')->get()->map(static fn ($work): array => [
+                'operationId' => $work->uuid, 'name' => (string) $work->name,
+                'normHours' => (string) ($work->norm_hours ?? '0.000'), 'quantity' => (string) $work->quantity,
+            ])->all(),
+        ];
+    }
+
     public function enqueue(
         int $tenantId, string $requestUuid, int $revision, string $action,
         ?array $availability = null, ?array $route = null, ?array $transitionIntent = null,
@@ -752,6 +776,14 @@ final class StoReservationOutbox
                 }
                 $payload = ['connectionId' => $connection->connection_id, 'requestId' => $requestUuid,
                     'commandId' => $commandId, 'revision' => $revision];
+            }
+            if ($action !== 'release') {
+                // A repeated enqueue must preserve the original command envelope,
+                // including historical scheduling-only commands.
+                $details = $previous ? (self::decode($previous->payload)['details'] ?? null) : $this->reservationDetails($request);
+                if ($details !== null) {
+                    $payload['details'] = $details;
+                }
             }
             // Strict shape and complete operation/route validation, even before the first DB write.
             StoReservationContract::command($action, $payload, $reservationId, $currentRoute);
@@ -828,6 +860,9 @@ final class StoReservationOutbox
             return false;
         }
         try {
+            if (isset($payload['details']) && $payload['details'] != $this->reservationDetails($request)) {
+                return false;
+            }
             $intent = self::decode($command->transition_intent);
             if ($intent !== null) {
                 $actor = $this->terminalActor($request, $command->action, $intent);
@@ -1016,7 +1051,7 @@ final class StoReservationOutbox
             'local_transition_failed', 'remote_diverged', 'transport_failure', 'reservation_not_found',
             'rate_limited', 'unauthorized', 'reservations_disabled', 'station_unavailable', 'missing_mapping',
             'no_capable_post', 'slot_conflict', 'idempotency_conflict', 'reservation_state_conflict',
-            'reservation_exists', 'stale_revision', 'operation_snapshot_unavailable', 'operation_set_changed',
+            'reservation_exists', 'stale_revision', 'operation_snapshot_unavailable', 'operation_set_changed', 'details_conflict',
             'route_unchanged', 'invalid_request', 'payload_too_large', 'invalid_route',
             'reservation_unavailable', 'invalid_response',
         ], true) ? $code : 'unknown_error');

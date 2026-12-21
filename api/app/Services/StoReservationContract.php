@@ -151,9 +151,14 @@ final class StoReservationContract
         self::check(in_array($action, ['hold', 'rebook', 'confirm', 'release'], true)
             && ($action === 'hold' ? $reservationId === null : self::id($reservationId)));
         $placement = in_array($action, ['hold', 'rebook'], true);
-        self::check(self::keys($payload, $placement
+        $keys = $placement
             ? ['requestId', 'commandId', 'revision', 'availability', 'route']
-            : ['connectionId', 'requestId', 'commandId', 'revision'])
+            : ['connectionId', 'requestId', 'commandId', 'revision'];
+        if (array_key_exists('details', $payload)) {
+            self::check($action !== 'release');
+            $keys[] = 'details';
+        }
+        self::check(self::keys($payload, $keys)
             && self::uuid($payload['requestId']) && self::uuid($payload['commandId']) && self::revision($payload['revision']));
         if ($placement) {
             self::check($currentRoute === null);
@@ -163,6 +168,9 @@ final class StoReservationContract
             self::check(self::uuid($payload['connectionId']) && $currentRoute !== null);
             $route = self::route($currentRoute, true);
             $connectionId = $payload['connectionId'];
+        }
+        if (array_key_exists('details', $payload)) {
+            self::details($payload['details'], array_column($route['segments'], 'operationId'));
         }
         try {
             self::check(strlen(json_encode($payload, JSON_THROW_ON_ERROR)) <= self::MAX_BODY);
@@ -174,6 +182,32 @@ final class StoReservationContract
             'reservationId' => $reservationId, 'revision' => $payload['revision'], 'route' => $route,
             'state' => match ($action) { 'confirm' => 'CONFIRMED', 'release' => 'RELEASED', default => 'HELD' },
         ];
+    }
+
+    private static function details(mixed $value, array $operationIds): void
+    {
+        $text = static fn (mixed $v, int $max, bool $empty = false): bool =>
+            is_string($v) && ($empty || trim($v) !== '') && mb_strlen($v) <= $max;
+        self::check(is_array($value) && self::keys($value, ['requestNumber', 'amount', 'vehicle', 'works'])
+            && $text($value['requestNumber'], 128) && is_int($value['amount'])
+            && $value['amount'] >= 0 && $value['amount'] <= 2147483647);
+        $v = $value['vehicle'];
+        self::check(is_array($v) && self::keys($v, ['id', 'make', 'model', 'vin', 'plate', 'year'])
+            && self::uuid($v['id']) && $text($v['make'], 128) && $text($v['model'], 128)
+            && $text($v['vin'], 64, true) && $text($v['plate'], 64, true)
+            && ($v['year'] === null || (is_int($v['year']) && $v['year'] >= 1800 && $v['year'] <= 2200)));
+        self::check(is_array($value['works']) && array_is_list($value['works'])
+            && count($value['works']) === count($operationIds));
+        $ids = [];
+        foreach ($value['works'] as $work) {
+            self::check(is_array($work) && self::keys($work, ['operationId', 'name', 'normHours', 'quantity'])
+                && self::uuid($work['operationId']) && !isset($ids[$work['operationId']])
+                && $text($work['name'], 512)
+                && is_string($work['normHours']) && preg_match('/^\d{1,9}(\.\d{1,3})?$/D', $work['normHours'])
+                && is_string($work['quantity']) && preg_match('/^\d{1,9}(\.\d{1,3})?$/D', $work['quantity']));
+            $ids[$work['operationId']] = true;
+        }
+        self::check(array_diff($operationIds, array_keys($ids)) === []);
     }
 
     public static function lookup(string $connectionId, string $requestId, ?string $reservationId): array
@@ -211,7 +245,7 @@ final class StoReservationContract
         if ($status === 409 && in_array($reason, [
             'station_unavailable', 'missing_mapping', 'no_capable_post', 'slot_conflict',
             'idempotency_conflict', 'reservation_state_conflict', 'reservation_exists',
-            'stale_revision', 'operation_snapshot_unavailable', 'operation_set_changed', 'route_unchanged',
+            'stale_revision', 'operation_snapshot_unavailable', 'operation_set_changed', 'route_unchanged', 'details_conflict',
         ], true)) {
             throw new StoReservationException('conflict', $reason, $status, $operationId);
         }

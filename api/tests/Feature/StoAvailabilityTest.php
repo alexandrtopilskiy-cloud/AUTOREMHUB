@@ -164,6 +164,7 @@ final class StoAvailabilityTest extends TestCase
         $f = $this->fixture();
         $vehicle = \App\Models\Vehicle::factory()->create([
             'tenant_id' => $f['tenant']->id, 'organization_id' => $f['repair']->customer_organization_id,
+            'make' => 'Toyota', 'model' => 'Camry', 'vin' => 'XW7BF4FK20S000098', 'plate_normalized' => 'У114СТ198',
         ]);
         $reason = \App\Models\ServiceReason::query()->create([
             'tenant_id' => $f['tenant']->id, 'name' => 'Test reason', 'code' => 'test-reason', 'active' => true,
@@ -183,6 +184,13 @@ final class StoAvailabilityTest extends TestCase
             self::PEER => Http::response($this->response($f)),
             self::RESERVATIONS => function (ClientRequest $request) use ($f) {
                 $this->assertSame(1, $f['repair']->refresh()->stage->value);
+                $details = $request->data()['details'];
+                $this->assertSame($f['repair']->number, $details['requestNumber']);
+                $this->assertSame('XW7BF4FK20S000098', $details['vehicle']['vin']);
+                $this->assertSame('У114СТ198', $details['vehicle']['plate']);
+                $this->assertSame('Not a canonical group', $details['works'][0]['name']);
+                $this->assertSame($f['line']->uuid, $details['works'][0]['operationId']);
+                $this->assertSame((int) round(\App\Support\AgentDiscount::summary($f['repair']->refresh())['stationAmount'] * 100), $details['amount']);
                 return Http::response([
                     'version' => 1, 'connectionId' => $f['connection']->connection_id,
                     'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-routing',
