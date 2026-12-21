@@ -72,6 +72,21 @@ export function stoReservationPendingMessage(request) {
     return 'Перенос времени СТО обрабатывается.';
 }
 
+// Only a newer authoritative request at the intended *different* stage
+// proves the lifecycle transition completed. A missing marker alone does not.
+export function stoReservationCompletionMessage(previous, current) {
+    const intent = previous?.intent;
+    if (!intent || previous.id !== current?.id || current.status
+        || !Number.isInteger(intent.revision) || !Number.isInteger(current.revision)
+        || current.revision <= intent.revision || previous.stage === current.stage
+        || intent.targetStage !== current.stage) return "";
+    const action = intent.kind === "time_rebook" ? "Время визита перенесено."
+        : intent.kind === "manager_advance" ? "Время зарезервировано."
+        : intent.action === "confirm" ? "Запись СТО подтверждена."
+        : intent.action === "release" ? "Резерв СТО освобождён." : "";
+    return action ? `${action} ${current.statusLabel ? "Этап: " + current.statusLabel + "." : ""}`.trim() : "";
+}
+
 // Browser supplies only a valid envelope. ARH derives the actual UTC horizon
 // and preferred start from the saved visit in the service time zone.
 export function routingSearch(request) {
@@ -137,4 +152,5 @@ export function createStoSchedulingApi(http) {
         },
     };
 }
+
 

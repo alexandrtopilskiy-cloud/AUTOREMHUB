@@ -14,7 +14,7 @@ import TransitionDialog from './TransitionDialog.vue';
 import StationDecisionDialog from './StationDecisionDialog.vue';
 import CustomerSlotDecisionDialog from './CustomerSlotDecisionDialog.vue';
 import { formatStoTime } from './stoTimeView.js';
-import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, routingSearch, exactRoutingOption } from '../../api/stoScheduling.js';
+import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, stoReservationCompletionMessage, routingSearch, exactRoutingOption } from '../../api/stoScheduling.js';
 import AcceptanceActPanel from './AcceptanceActPanel.vue';
 import WorkChangePanel from './WorkChangePanel.vue';
 import WorkLineDialog from './WorkLineDialog.vue';
@@ -169,6 +169,21 @@ async function routeAtDesiredTime(confirmDeclinedStation) {
   } finally { routingBusy.value = false; }
 }
 const stoTimeFenced = computed(() => !!stoTimeStatus.value);
+const stoTimeProcessing = computed(() => stoTimeFenced.value
+  && !['needs_review', 'unknown'].includes(stoTimeStatus.value));
+const stoTimeCompletion = ref('');
+watch(() => ({
+  id: props.request.id, stage: props.request.stage, revision: props.request.revision,
+  intent: props.request.stoReservationTransition ? {...props.request.stoReservationTransition} : null,
+  status: stoTimeStatus.value, statusLabel: props.request.statusLabel,
+}), (current, previous) => {
+  if (current.status || previous?.id !== current.id || previous?.stage !== current.stage) {
+    stoTimeCompletion.value = '';
+  }
+  if (previous?.status && !current.status) {
+    stoTimeCompletion.value = stoReservationCompletionMessage(previous, current);
+  }
+}, {immediate: true});
 async function refreshStoTime() {
   try { await props.perform('refreshStoTime'); } catch { /* родитель отображает ошибку */ }
 }
@@ -1257,6 +1272,7 @@ onMounted(() => {
     </div>
 
     <div v-if="stoTimeFenced" class="manager-parts-banner" role="status">
+      <span v-if="stoTimeProcessing" class="sto-reservation-spinner" aria-hidden="true"></span>
       <span v-if="stoTimeStatus === 'needs_review'">
         <strong>Требуется сверка операции с резервом СТО.</strong> Заявка заблокирована до устранения расхождения.
       </span>
@@ -1264,9 +1280,14 @@ onMounted(() => {
         <strong>Результат операции с резервом СТО неизвестен.</strong> Обновите заявку, прежде чем повторять действие.
       </span>
       <span v-else>
-        <strong>{{ stoReservationPendingMessage(request) }}</strong> Этап и назначенная СТО не меняются до подтверждения. Не отправляйте повторный запрос.
+        <strong>{{ stoReservationPendingMessage(request) }}</strong> Дождитесь ответа STO.ARH. Состояние обновляется автоматически; повторно отправлять запрос не нужно.
       </span>
       <button type="button" class="ghost-btn" :disabled="busy" @click="refreshStoTime">Обновить состояние</button>
+    </div>
+
+    <div v-if="stoTimeCompletion && !stoTimeFenced" class="sto-reservation-complete" role="status">
+      <span>{{ stoTimeCompletion }}</span>
+      <button type="button" class="ghost-btn" @click="stoTimeCompletion = ''">Закрыть</button>
     </div>
 
     <!-- Вкладки ЗР: стартовая вкладка зависит от этапа -->
@@ -2064,7 +2085,8 @@ onMounted(() => {
     >
       <div class="route-save-state">
         <div class="route-save-message">
-          <strong v-if="stoTimeFenced" class="unsaved-label">Ожидается сверка с СТО</strong>
+          <strong v-if="stoTimeProcessing" class="unsaved-label sto-reservation-footer"><span class="sto-reservation-spinner" aria-hidden="true"></span> Ожидается ответ STO.ARH</strong>
+          <strong v-else-if="stoTimeFenced" class="unsaved-label">Ожидается сверка с СТО</strong>
           <strong v-else-if="dirty" class="unsaved-label">
             Изменения не сохранены
           </strong>
@@ -2315,4 +2337,40 @@ onMounted(() => {
   </section>
 </template>
 
-
+<style>
+.sto-reservation-spinner {
+  display: inline-block;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: sto-reservation-spin 0.8s linear infinite;
+}
+.sto-reservation-footer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sto-reservation-complete {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid #86b69b;
+  border-left: 4px solid #27814d;
+  border-radius: 6px;
+  background: #e8f5ec;
+  color: #14532d;
+}
+@keyframes sto-reservation-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sto-reservation-spinner { animation: none; }
+}
+</style>

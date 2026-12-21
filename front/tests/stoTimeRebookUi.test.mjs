@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {stoReservationCompletionMessage} from "../src/api/stoScheduling.js";
 import {createRequestStore} from "../src/stores/requestStore.js";
 import {utcDateRange, formatStoTime, offsetLabel} from "../src/features/requests/stoTimeView.js";
 
@@ -94,4 +95,18 @@ test("UTC range is inclusive of the last calendar day and peer time does not dep
     assert.throws(() => utcDateRange("2030-01-01", "2030-02-01"), /период/);
     assert.equal(offsetLabel(330), "UTC+05:30");
     assert.match(formatStoTime("2030-01-02T21:15:00Z", 180), /03\.01\.2030.*00:15/);
+});
+
+test("reservation completion requires the authoritative target stage and newer revision", () => {
+    const before = {id:"r1", stage:2, revision:6, status:"pending",
+        intent:{kind:"time_rebook", action:"rebook", status:"pending", revision:6, targetStage:3}};
+    const after = {id:"r1", stage:3, revision:7, status:"", statusLabel:"Согласование заказчиком"};
+    assert.equal(stoReservationCompletionMessage(before, after), "Время визита перенесено. Этап: Согласование заказчиком.");
+    for (const current of [
+        {...after, revision:6}, {...after, stage:2}, {...after, stage:1},
+        {...after, status:"pending"}, {...after, status:"needs_review"}, {...after, id:"r2"},
+    ]) assert.equal(stoReservationCompletionMessage(before, current), "");
+    assert.equal(stoReservationCompletionMessage({...before, intent:null}, after), "");
+    assert.match(stoReservationCompletionMessage({...before, stage:1, intent:{...before.intent,kind:"manager_advance",targetStage:2}},
+        {...after,stage:2}), /Время зарезервировано/);
 });
