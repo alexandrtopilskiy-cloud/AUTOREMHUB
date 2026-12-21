@@ -73,18 +73,18 @@ final class StoReservationContract
         $previousEnd = null;
         foreach ($value['segments'] as $segment) {
             self::check(is_array($segment)
-                && (!$strict || self::keys($segment, ['operationId', 'workplaceId', 'start', 'end', 'durationMinutes', 'reservedMinutes']))
+                && (!$strict || self::keys($segment, array_merge(['operationId', 'workplaceId', 'start', 'end', 'durationMinutes', 'reservedMinutes'], array_key_exists('workIntervals', $segment) ? ['workIntervals'] : [])))
                 && self::uuid($segment['operationId'] ?? null) && !isset($seen[$segment['operationId']])
                 && self::id($segment['workplaceId'] ?? null)
                 && is_int($segment['durationMinutes'] ?? null) && $segment['durationMinutes'] >= 1
-                && $segment['durationMinutes'] <= 1440
+                && $segment['durationMinutes'] <= 44640
                 && ($segment['reservedMinutes'] ?? null) === intdiv($segment['durationMinutes'] + 14, 15) * 15);
             $segmentStart = self::utc($segment['start'] ?? null);
             $segmentEnd = self::utc($segment['end'] ?? null);
             $from = StoAvailabilityContract::utcMillis($segmentStart);
             $to = StoAvailabilityContract::utcMillis($segmentEnd);
             self::check(($previousEnd === null ? $from === $routeStart : $from >= $previousEnd)
-                && $to <= $routeEnd && $to - $from === $segment['reservedMinutes'] * 60000);
+                && $to <= $routeEnd && StoAvailabilityContract::validSegmentTiming($segment));
             $seen[$segment['operationId']] = true;
             $previousEnd = $to;
             $segments[] = [
@@ -92,6 +92,11 @@ final class StoReservationContract
                 'start' => $segmentStart, 'end' => $segmentEnd,
                 'durationMinutes' => $segment['durationMinutes'], 'reservedMinutes' => $segment['reservedMinutes'],
             ];
+            if (isset($segment['workIntervals'])) {
+                $segments[count($segments) - 1]['workIntervals'] = array_map(static fn (array $w): array => [
+                    'start' => self::utc($w['start']), 'end' => self::utc($w['end']),
+                ], $segment['workIntervals']);
+            }
         }
         self::check($previousEnd === $routeEnd);
         return ['start' => $start, 'end' => $end, 'segments' => $segments];
@@ -119,7 +124,7 @@ final class StoReservationContract
                 && is_string($operation['workTypeId']) && preg_match('/^[1-9][0-9]{0,18}$/D', $operation['workTypeId']) === 1
                 && is_string($operation['groupCode']) && preg_match('/^[A-Z]{2}$/D', $operation['groupCode']) === 1
                 && is_string($operation['groupName']) && trim($operation['groupName']) !== '' && mb_strlen($operation['groupName']) <= 255
-                && is_int($operation['durationMinutes']) && $operation['durationMinutes'] >= 1 && $operation['durationMinutes'] <= 1440
+                && is_int($operation['durationMinutes']) && $operation['durationMinutes'] >= 1 && $operation['durationMinutes'] <= 44640
                 && is_array($operation['dependsOn']) && array_is_list($operation['dependsOn']) && count($operation['dependsOn']) <= 50);
             $dependencies = [];
             foreach ($operation['dependsOn'] as $dependency) {
