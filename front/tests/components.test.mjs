@@ -2162,6 +2162,17 @@ test("ordinary reservation intents keep the request open with authoritative pend
     try {
         const {default: App} = await server.ssrLoadModule("/src/App.vue");
         const {default: RepairEditor} = await server.ssrLoadModule("/src/features/requests/RepairEditor.vue");
+        for (const fenced of [true,false]) {
+            const row = {...request(),number:"ZR-1",stage:3,statusLabel:"Согласование заказчиком"};
+            const messages = [];
+            const vm = {activeId:"request:1",current:row,store:{
+                submitStoTime:async()=>({state:"pending",revision:2}),
+                get:()=>row,stoTimeFenced:()=>fenced,
+            },notify:message=>messages.push(message)};
+            await App.methods.perform.call(vm,"stoTimeRebook",{},"selection","");
+            assert.equal(messages.length,1);
+            assert.match(messages[0],fenced ? /Проверяется состояние резерва СТО/ : /Согласование заказчиком/);
+        }
         for (const [stage, role, kind, action, method, message] of [
             [1,"manager","station_reassignment","release","saveAndExit",/прежней СТО/],
             [1,"manager","stage_transition","release","transition",/освобождение резерва СТО/],
@@ -2183,7 +2194,18 @@ test("ordinary reservation intents keep the request open with authoritative pend
             }));
             assert.match(html,message);
             assert.match(html,/Обновить состояние/);
+            assert.match(html,/sto-reservation-spinner/);
+            assert.match(html,/Состояние обновляется автоматически/);
             assert.doesNotMatch(html,/Изменения сохранены/);
+            for (const status of ["unknown", "needs_review"]) {
+                const blocked = await renderToString(createSSRApp(RepairEditor,{
+                    request:{...row,stoReservationTransition:{...row.stoReservationTransition,status}},
+                    user:{role},records:[],references,busy:false,perform:async()=>{},
+                }));
+                assert.doesNotMatch(blocked,/sto-reservation-spinner/);
+                assert.match(blocked,/Обновить состояние/);
+            }
         }
     } finally { await server.close(); }
 });
+
