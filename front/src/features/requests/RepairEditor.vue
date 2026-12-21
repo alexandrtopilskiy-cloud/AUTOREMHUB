@@ -14,7 +14,7 @@ import TransitionDialog from './TransitionDialog.vue';
 import StationDecisionDialog from './StationDecisionDialog.vue';
 import CustomerSlotDecisionDialog from './CustomerSlotDecisionDialog.vue';
 import { formatStoTime } from './stoTimeView.js';
-import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, routingSearch, exactRoutingOption } from '../../api/stoScheduling.js';
+import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, routingSearch, exactRoutingOption, isMultiDayRoute } from '../../api/stoScheduling.js';
 import AcceptanceActPanel from './AcceptanceActPanel.vue';
 import WorkChangePanel from './WorkChangePanel.vue';
 import WorkLineDialog from './WorkLineDialog.vue';
@@ -162,7 +162,7 @@ async function routeAtDesiredTime(confirmDeclinedStation) {
         || stageOneMode.value !== 'select') return;
     preview.confirmDeclinedStation = confirmDeclinedStation === true;
     const exact = exactRoutingOption(preview);
-    if (exact) await submitRoutingOption(preview, exact.selectionKey);
+    if (exact && !isMultiDayRoute(exact, preview.utcOffset)) await submitRoutingOption(preview, exact.selectionKey);
     else routingPreview.value = preview;
   } catch (error) {
     routingError.value = error.message;
@@ -2227,9 +2227,9 @@ onMounted(() => {
     </div>
 
     <dialog v-if="routingPreview && !stoTimeFenced" open class="action-dialog">
-      <h3>Желаемое время недоступно</h3>
-      <p v-if="!routingPreview.routes.length">Нет свободных вариантов на ближайшие 7 дней. Измените желаемую дату визита.</p>
-      <p v-else>Выберите другое свободное время. Заявка будет передана после подтверждения резерва.</p>
+      <h3>{{ exactRoutingOption(routingPreview) ? 'Ремонт займёт несколько дней' : 'Желаемое время недоступно' }}</h3>
+      <p v-if="!routingPreview.routes.length">Нет свободных вариантов на ближайший 31 день. Измените желаемую дату визита.</p>
+      <p v-else>Выберите время. Если работа продолжается на следующий день, пост остаётся за автомобилем и ночью. Заявка будет передана после подтверждения резерва.</p>
       <div v-for="route in routingPreview.routes" :key="route.selectionKey">
         <button type="button" class="ghost-btn" :disabled="busy || dirty || routingBusy"
           @click="submitRoutingOption(routingPreview, route.selectionKey)">
