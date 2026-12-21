@@ -13,8 +13,8 @@ import AttachmentPanel from './AttachmentPanel.vue';
 import TransitionDialog from './TransitionDialog.vue';
 import StationDecisionDialog from './StationDecisionDialog.vue';
 import CustomerSlotDecisionDialog from './CustomerSlotDecisionDialog.vue';
-import StoTimeRoutePicker from './StoTimeRoutePicker.vue';
-import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage } from '../../api/stoScheduling.js';
+import { formatStoTime } from './stoTimeView.js';
+import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, routingSearch, exactRoutingOption } from '../../api/stoScheduling.js';
 import AcceptanceActPanel from './AcceptanceActPanel.vue';
 import WorkChangePanel from './WorkChangePanel.vue';
 import WorkLineDialog from './WorkLineDialog.vue';
@@ -135,15 +135,38 @@ const stoTimeStatus = computed(() => stoReservationStatus(props.request, props.s
 const stageOneManager = computed(() => props.user.role === 'manager' && props.request.stage === 1
   && (props.request.stoStageOneTiming != null || props.request.permissions?.editableFields?.includes('slot')));
 const stageOneMode = computed(() => stageOneManager.value ? stoTimeRebookMode(props.request) : 'legacy');
-const stageOneChoice = ref(null);
-const stageOneNeedsHold = computed(() => stageOneManager.value && stageOneMode.value !== 'legacy'
-  && (stageOneMode.value !== 'select' || props.request.stoStageOneTiming?.state !== 'held'));
-async function submitStageOneTime() {
-  if (!stageOneChoice.value || props.dirty || props.busy || stageOneMode.value !== 'select' || !isAllowed('slot')) return;
-  const selected = stageOneChoice.value;
-  try { await props.perform('stoTimeRebook', selected.preview, selected.selectionKey, ''); }
-  catch { /* родитель отображает ошибку */ }
-  finally { stageOneChoice.value = null; }
+const routingPreview = ref(null);
+const routingError = ref('');
+const routingBusy = ref(false);
+const stageOneNeedsHold = computed(() => stageOneManager.value && stageOneMode.value === 'select'
+  && (props.request.stoStageOneTiming?.needsSelection ?? props.request.stoStageOneTiming?.state !== 'held'));
+const stageOneBlocked = computed(() => stageOneManager.value && stageOneMode.value === 'blocked');
+watch([() => props.request.id, () => props.request.revision, () => props.dirty], () => { routingPreview.value = null; routingError.value = ''; });
+
+async function submitRoutingOption(preview, selectionKey) {
+  if (props.dirty || props.busy || stageOneMode.value !== 'select' || preview.revision !== props.request.revision
+      || preview.requestId !== props.request.id) return;
+  routingPreview.value = null;
+  try { await props.perform('stoTimeRebook', preview, selectionKey, ''); }
+  catch { /* родитель отображает ошибку; повторный POST не выполняется */ }
+}
+
+async function routeAtDesiredTime(confirmDeclinedStation) {
+  if (routingBusy.value) return;
+  routingBusy.value = true;
+  routingError.value = '';
+  try {
+    const source = {...props.request};
+    const preview = await marketplaceApi.previewStoTime(source, routingSearch(source));
+    if (props.dirty || props.busy || props.request.id !== source.id || props.request.revision !== source.revision
+        || stageOneMode.value !== 'select') return;
+    preview.confirmDeclinedStation = confirmDeclinedStation === true;
+    const exact = exactRoutingOption(preview);
+    if (exact) await submitRoutingOption(preview, exact.selectionKey);
+    else routingPreview.value = preview;
+  } catch (error) {
+    routingError.value = error.message;
+  } finally { routingBusy.value = false; }
 }
 const stoTimeFenced = computed(() => !!stoTimeStatus.value);
 async function refreshStoTime() {
@@ -1107,7 +1130,7 @@ watch(stoTimeFenced, (fenced) => {
 });
 
 async function openNext(confirmDeclinedStation = false) {
-  if (props.dirty || props.busy || stoTimeFenced.value || stageOneNeedsHold.value) {
+  if (props.dirty || props.busy || stoTimeFenced.value || stageOneBlocked.value || routingBusy.value) {
     return;
   }
 
@@ -1136,6 +1159,10 @@ async function openNext(confirmDeclinedStation = false) {
   if (managerRoutesToStation.value || managerReviewingStationChanges.value) {
     if (managerRoutesToStation.value && confirmDeclinedStation !== true && (props.request.declinedStationIds || []).includes(props.request.stationId)) {
       declinedStationDialog.value = true;
+      return;
+    }
+    if (stageOneNeedsHold.value) {
+      await routeAtDesiredTime(confirmDeclinedStation);
       return;
     }
     try {
@@ -1386,7 +1413,7 @@ onMounted(() => {
         <ConfirmedDateTimeInput
           v-model="request.slot"
           title="Желаемая дата и время визита"
-          :disabled="!isAllowed('slot') || stageOneMode !== 'legacy'"
+          :disabled="!isAllowed('slot') || stageOneBlocked || routingBusy"
           :min-time="VISIT_TIME_START"
           :max-time="VISIT_TIME_END"
           @confirm="touch"
@@ -1435,16 +1462,8 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-if="stageOneManager && stageOneMode === 'select'" class="feature-card">
-        <h3>Свободное время СТО</h3>
-        <p v-if="request.stoStageOneTiming?.state === 'held'"><strong>Предварительный резерв подтверждён расписанием СТО.</strong> Для изменения выберите новый интервал.</p>
-        <p v-if="dirty">Сначала сохраните назначение СТО и изменения работ.</p>
-        <StoTimeRoutePicker v-model="stageOneChoice" :request="request" :busy="busy || dirty || !isAllowed('slot')" />
-        <button type="button" class="primary-btn" :disabled="busy || dirty || !stageOneChoice || !isAllowed('slot')" @click="submitStageOneTime">
-          {{ request.stoStageOneTiming?.state === 'held' ? 'Перенести резерв' : 'Зарезервировать время' }}
-        </button>
-      </div>
-      <p v-else-if="stageOneManager && stageOneMode === 'blocked' && !stoTimeFenced" role="status">
+      <FormAlert v-if="routingError">{{ routingError }}</FormAlert>
+      <p v-if="stageOneBlocked && !stoTimeFenced" role="status">
         Выбор времени СТО недоступен. Назначьте и сохраните СТО или обновите заявку.
       </p>
 
@@ -2101,7 +2120,8 @@ onMounted(() => {
         </strong>
         <strong v-else>{{ routeActionTitle }}</strong>
         <small v-if="dirty">Сначала сохраните внесённые изменения</small>
-        <small v-else-if="stageOneNeedsHold">Сначала получите подтверждённый предварительный резерв СТО.</small>
+        <small v-else-if="routingBusy">Проверяется доступность СТО…</small>
+        <small v-else-if="stageOneNeedsHold">При передаче заявки время резервируется автоматически.</small>
         <small v-else-if="advanceBlockedByWorkChange" class="error-message">
           {{ ADVANCE_BLOCKED_HINT }}
         </small>
@@ -2198,7 +2218,7 @@ onMounted(() => {
               ? routeActionTitle
               : 'Далее по маршруту'
           "
-          :disabled="busy || stoTimeFenced || dirty || stageOneNeedsHold || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
+          :disabled="busy || stoTimeFenced || dirty || stageOneBlocked || routingBusy || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
           @click="openNext"
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>
@@ -2206,6 +2226,18 @@ onMounted(() => {
       </div>
     </div>
 
+    <dialog v-if="routingPreview && !stoTimeFenced" open class="action-dialog">
+      <h3>Желаемое время недоступно</h3>
+      <p v-if="!routingPreview.routes.length">Нет свободных вариантов на ближайшие 7 дней. Измените желаемую дату визита.</p>
+      <p v-else>Выберите другое свободное время. Заявка будет передана после подтверждения резерва.</p>
+      <div v-for="route in routingPreview.routes" :key="route.selectionKey">
+        <button type="button" class="ghost-btn" :disabled="busy || dirty || routingBusy"
+          @click="submitRoutingOption(routingPreview, route.selectionKey)">
+          {{ formatStoTime(route.start, routingPreview.utcOffset) }} — {{ formatStoTime(route.end, routingPreview.utcOffset) }}
+        </button>
+      </div>
+      <button type="button" class="ghost-btn" @click="routingPreview = null">Отмена</button>
+    </dialog>
     <WorkLineDialog
       v-if="dialogWork"
       :work="dialogWork"

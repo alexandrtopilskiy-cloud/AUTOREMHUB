@@ -102,6 +102,10 @@ final class RepairRequestResource extends JsonResource
                 default => 'blocked',
             };
             $stageOneTiming = ['mode' => $mode, 'state' => $snapshot['state']];
+            if ($mode === 'select') {
+                $stageOneTiming['needsSelection'] = $snapshot['state'] !== 'held'
+                    || !($reservationOutbox->verifiedTiming($this->resource)['matchesPlan'] ?? false);
+            }
             if ($mode === 'select' && $snapshot['state'] !== 'held'
                 && \App\Services\StoTechnologyRules::configuredFor((int) $this->resource->tenant_id)) {
                 $stageOneTiming['planningMode'] = 'configured';

@@ -344,12 +344,18 @@ final class StoReservationOutbox
         }
         $intent = self::decode($row->transition_intent);
         $reassignment = self::isReassignment($intent);
+        $managerAdvance = self::isManagerAdvance($intent);
         return [
             'action' => $row->action, 'status' => $row->status,
             'revision' => (int) $row->revision,
-            'targetStage' => $row->action === 'rebook' ? ($intent['targetStage'] ?? null) : ($reassignment ? 1 : ($row->action === 'release' ? 0 : 4)),
-            'kind' => $row->action === 'rebook' ? 'time_rebook' : ($reassignment ? 'station_reassignment' : 'stage_transition'),
+            'targetStage' => $managerAdvance || $row->action === 'rebook' ? ($intent['targetStage'] ?? null) : ($reassignment ? 1 : ($row->action === 'release' ? 0 : 4)),
+            'kind' => $managerAdvance ? 'manager_advance' : ($row->action === 'rebook' ? 'time_rebook' : ($reassignment ? 'station_reassignment' : 'stage_transition')),
         ];
+    }
+
+    private static function isManagerAdvance(?array $intent): bool
+    {
+        return $intent !== null && array_key_exists('confirmDeclinedStation', $intent);
     }
 
     private static function isReassignment(?array $intent): bool
@@ -408,6 +414,16 @@ final class StoReservationOutbox
         if ($intent === null) {
             return;
         }
+        if (self::isManagerAdvance($intent)) {
+            if (!in_array($action, ['hold', 'rebook'], true) || $stage !== 1
+                || array_keys($intent) !== ['actorId', 'targetStage', 'confirmDeclinedStation']
+                || !is_int($intent['actorId']) || $intent['actorId'] <= 0
+                || !in_array($intent['targetStage'], [2, 3], true)
+                || !is_bool($intent['confirmDeclinedStation'])) {
+                throw new InvalidArgumentException('Invalid manager advance intent.');
+            }
+            return;
+        }
         if ($action === 'rebook') {
             if (array_keys($intent) !== ['actorId', 'comment', 'slot', 'targetStage']
                 || !is_int($intent['actorId']) || $intent['actorId'] <= 0
@@ -446,6 +462,14 @@ final class StoReservationOutbox
         $actor = User::query()->with('organization')->find($intent['actorId']);
         if (!$actor || !$actor->hasPlatformAccess() || $actor->tenantId() !== (int) $request->tenant_id) {
             $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+        }
+        if (self::isManagerAdvance($intent)) {
+            if ($actor->role !== UserRole::Manager || !in_array('requests.manage', $actor->access_rights ?? [], true)
+                || app(RepairRequestService::class)->prepareManagerAdvance($request, UserDto::fromUserModel($actor),
+                    $intent['confirmDeclinedStation']) !== $intent) {
+                $this->conflict('STO_TRANSITION_ACTOR_UNAVAILABLE');
+            }
+            return $actor;
         }
         if ($action === 'release' && ($actor->role !== UserRole::Manager
             || !in_array('requests.manage', $actor->access_rights ?? [], true)
@@ -734,7 +758,7 @@ final class StoReservationOutbox
             $workSnapshotHash = null;
             if ($placement) {
                 $this->assertCatalog($request, $availability);
-                if ($action === 'rebook' && $transitionIntent !== null) {
+                if ($action === 'rebook' && $transitionIntent !== null && !self::isManagerAdvance($transitionIntent)) {
                     $this->assertRouteSlot($transitionIntent['slot'], $route);
                 } else {
                     $this->assertRouteTime($request, $route);
@@ -807,7 +831,7 @@ final class StoReservationOutbox
             $intent = self::decode($command->transition_intent);
             if ($intent !== null) {
                 $actor = $this->terminalActor($request, $command->action, $intent);
-                if ($command->action === 'rebook'
+                if ($command->action === 'rebook' && !self::isManagerAdvance($intent)
                     && app(RepairRequestService::class)->prepareRebookDecision(
                         $request, UserDto::fromUserModel($actor), $intent['slot'], $intent['comment'],
                     ) !== $intent) {
@@ -816,7 +840,7 @@ final class StoReservationOutbox
             }
             if (in_array($command->action, ['hold', 'rebook'], true)) {
                 $this->assertCatalog($request, $payload['availability']);
-                if ($command->action === 'rebook' && $intent !== null) {
+                if ($command->action === 'rebook' && $intent !== null && !self::isManagerAdvance($intent)) {
                     $this->assertRouteSlot($intent['slot'], $payload['route']);
                 } else {
                     $this->assertRouteTime($request, $payload['route']);
@@ -912,7 +936,14 @@ final class StoReservationOutbox
                 $intent = self::decode($command->transition_intent);
                 $actor = $this->terminalActor($request, $command->action, $intent);
                 $service = app(RepairRequestService::class);
-                if (self::isReassignment($intent)) {
+                if (self::isManagerAdvance($intent)) {
+                    $saved = $service->transition($actor, new TransitionDto(
+                        $request->uuid, $request->revision, TransitionAction::Next, '',
+                        confirmDeclinedStation: $intent['confirmDeclinedStation']));
+                    if ($saved->stage->value !== $intent['targetStage']) {
+                        $this->conflict('STO_RESERVATION_TRANSITION_REQUIRED');
+                    }
+                } elseif (self::isReassignment($intent)) {
                     $destination = $this->reassignmentTarget($request, $intent['stationId']);
                     $saved = $service->update($actor, new UpdateRepairRequestDto(
                         $request->uuid, $request->revision, ['stationId' => $intent['stationId']],

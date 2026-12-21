@@ -52,7 +52,7 @@ final class StoAvailabilityTest extends TestCase
         ]);
         $line = RequestWork::query()->create([
             'repair_request_id' => $repair->id, 'name' => 'Not a canonical group',
-            'work_type_id' => $type->id, 'quantity' => '2', 'norm_hours' => '8',
+            'work_type_id' => $type->id, 'quantity' => '2', 'norm_hours' => '0.258',
         ]);
         $connection = null;
         if ($connected) {
@@ -121,6 +121,98 @@ final class StoAvailabilityTest extends TestCase
         $this->assertSame(1, $f['repair']->stage->value);
     }
 
+    public function test_first_hold_derives_minutes_and_default_sequence_without_browser_plan(): void
+    {
+        $f = $this->fixture();
+        $f['line']->update(['norm_hours' => '0.100', 'quantity' => '2']);
+        $second = RequestWork::query()->create([
+            'repair_request_id' => $f['repair']->id, 'name' => 'Second work',
+            'work_type_id' => $f['type']->id, 'quantity' => '1', 'norm_hours' => '0.100',
+        ]);
+        $peer = $this->response($f);
+        $start = CarbonImmutable::parse($peer['routes'][0]['start']);
+        $middle = $start->addMinutes(15)->format('Y-m-d\TH:i:s.v\Z');
+        $end = $start->addMinutes(30)->format('Y-m-d\TH:i:s.v\Z');
+        $segment = array_replace($peer['routes'][0]['segments'][0], [
+            'durationMinutes' => 12, 'reservedMinutes' => 15, 'end' => $middle,
+        ]);
+        $peer['routes'][0]['end'] = $end;
+        $peer['routes'][0]['segments'] = [$segment, array_replace($segment, [
+            'operationId' => $second->uuid, 'start' => $middle, 'end' => $end, 'durationMinutes' => 6,
+        ])];
+        Sanctum::actingAs($f['manager']);
+        Http::fake([self::PEER => Http::response($peer)]);
+        $input = $f['payload'];
+        unset($input['operations']);
+        $this->postJson($this->path($f), $input)->assertOk()
+            ->assertJsonPath('routes.0.segments.0.durationMinutes', 12)
+            ->assertJsonPath('routes.0.segments.1.durationMinutes', 6);
+        Http::assertSent(fn (ClientRequest $request) => $request->data()['operations'][0]['durationMinutes'] === 12
+            && $request->data()['operations'][1]['durationMinutes'] === 6
+            && $request->data()['operations'][1]['dependsOn'] === [$f['line']->uuid]);
+        $input['operations'] = [
+            ['operationId' => $f['line']->uuid, 'durationMinutes' => 1, 'dependsOn' => []],
+            ['operationId' => $second->uuid, 'durationMinutes' => 6, 'dependsOn' => []],
+        ];
+        $this->postJson($this->path($f), $input)->assertUnprocessable()->assertJsonPath('error.code', 'STO_WORK_NORM_CHANGED');
+        Http::assertSentCount(1);
+    }
+
+    public function test_ordinary_routing_transfers_only_after_verified_hold(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $vehicle = \App\Models\Vehicle::factory()->create([
+            'tenant_id' => $f['tenant']->id, 'organization_id' => $f['repair']->customer_organization_id,
+        ]);
+        $reason = \App\Models\ServiceReason::query()->create([
+            'tenant_id' => $f['tenant']->id, 'name' => 'Test reason', 'code' => 'test-reason', 'active' => true,
+        ]);
+        $f['repair']->forceFill([
+            'vehicle_id' => $vehicle->id, 'reason_id' => $reason->id,
+            'contact_snapshot' => ['fullName' => 'Contact', 'phone' => '+70000000000'],
+            'data' => ['mileage' => '1000', 'slot' => CarbonImmutable::parse($f['payload']['from'])
+                ->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i'), 'stationSlot' => ''],
+        ])->save();
+        $f['line']->update(['hourly_rate' => '100', 'line_amount' => '51.60']);
+        \App\Models\RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => 1, 'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        Sanctum::actingAs($f['manager']);
+        Http::fake([
+            self::PEER => Http::response($this->response($f)),
+            self::RESERVATIONS => function (ClientRequest $request) use ($f) {
+                $this->assertSame(1, $f['repair']->refresh()->stage->value);
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-routing',
+                    'revision' => $request->data()['revision'], 'state' => 'HELD', 'route' => $request->data()['route'],
+                ]);
+            },
+        ]);
+        $input = $f['payload'] + ['routing' => true];
+        unset($input['operations']);
+        $preview = $this->postJson($this->path($f), $input)->assertOk();
+        $this->assertSame(CarbonImmutable::parse($f['payload']['from'])->getTimestamp(),
+            CarbonImmutable::parse($preview->json('preferredStart'))->getTimestamp());
+        $queued = $this->postJson($this->reservationPath($f), $input + [
+            'selectionKey' => $preview->json('routes.0.selectionKey'), 'confirmDeclinedStation' => false,
+        ])->assertStatus(202);
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+        $this->assertSame(4, $f['repair']->revision);
+        $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
+            ->assertJsonPath('request.stoReservationTransition.kind', 'manager_advance')
+            ->assertJsonPath('request.stoReservationTransition.targetStage', 2);
+        Http::assertSentCount(2);
+        $this->assertSame(1, app(StoReservationOutbox::class)->deliverDue());
+        $this->assertSame(2, $f['repair']->refresh()->stage->value);
+        $this->assertSame(5, $f['repair']->revision);
+        $this->assertSame('delivered', DB::table('sto_reservation_outbox')->where('command_id', $queued->json('commandId'))->value('status'));
+        $this->getJson($this->reservationPath($f))->assertOk()->assertJsonPath('state', 'held');
+        $this->assertSame(0, app(StoReservationOutbox::class)->deliverDue());
+        Http::assertSentCount(3);
+    }
+
     public function test_unconnected_station_is_distinct_from_failed_connection(): void
     {
         $f = $this->fixture(false);
@@ -161,14 +253,16 @@ final class StoAvailabilityTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_archived_catalog_and_missing_explicit_duration_fail_before_http(): void
+    public function test_archived_catalog_and_missing_saved_norm_fail_before_http(): void
     {
         $f = $this->fixture();
         Sanctum::actingAs($f['manager']);
         Http::fake();
         $missing = $f['payload'];
         unset($missing['operations']);
-        $this->postJson($this->path($f), $missing)->assertUnprocessable()->assertJsonPath('error.code', 'STO_WORK_LINES_REQUIRED');
+        $f['line']->update(['norm_hours' => null]);
+        $this->postJson($this->path($f), $missing)->assertUnprocessable()->assertJsonPath('error.code', 'STO_WORK_NORM_REQUIRED');
+        $f['line']->update(['norm_hours' => '0.258']);
         $f['type']->update(['active' => false, 'archived_at' => now()]);
         $this->postJson($this->path($f), $f['payload'])->assertUnprocessable()->assertJsonPath('error.code', 'STO_WORK_CATALOG_REQUIRED');
         Http::assertNothingSent();
@@ -246,7 +340,7 @@ final class StoAvailabilityTest extends TestCase
             },
         ]);
         $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
-            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'select', 'state' => 'none']);
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'select', 'state' => 'none', 'needsSelection' => true]);
         $key = $this->option($f);
         $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/D', $key);
         $requestBody = $f['payload'] + ['selectionKey' => $key];
@@ -289,9 +383,9 @@ final class StoAvailabilityTest extends TestCase
             ->assertJsonPath('remoteState', 'HELD')->assertJsonPath('remoteRevision', 4)
             ->assertJsonPath('route.start', $peer['routes'][0]['start']);
         $this->getJson('/api/requests/'.$f['repair']->uuid)->assertOk()
-            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'select', 'state' => 'held']);
+            ->assertJsonPath('request.stoStageOneTiming', ['mode' => 'select', 'state' => 'held', 'needsSelection' => false]);
         app(StoReservationOutbox::class)->assertTransitionReady($repair, RepairStage::StationApproval);
-        // Actual route end, not the legacy norm-hour approximation (8 hours x 2).
+        // Actual route end, not the legacy norm-hour approximation.
         app(RepairRequestService::class)->recalculatePlannedCompletion($repair);
         $this->assertSame(CarbonImmutable::parse($peer['routes'][0]['end'])->getTimestamp(), $repair->planned_completion_at->getTimestamp());
         $this->assertSame(1, $repair->refresh()->stage->value);
@@ -632,7 +726,7 @@ final class StoAvailabilityTest extends TestCase
         ]);
         $second = RequestWork::query()->create([
             'repair_request_id' => $f['repair']->id, 'name' => 'Second work',
-            'work_type_id' => $secondType->id, 'quantity' => '1', 'norm_hours' => '9',
+            'work_type_id' => $secondType->id, 'quantity' => '1', 'norm_hours' => '0.510',
         ]);
         $configured = fn (array $after) => config(['sto_integration.technology_rules_json' => json_encode(
             (object) [$f['tenant']->id => ['LG-00001' => [], 'LG-00002' => $after]], JSON_THROW_ON_ERROR)]);

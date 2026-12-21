@@ -6,14 +6,14 @@ This is an execution checklist, not evidence that checks already passed. Use mat
 
 - Record ARH and STO.ARH main SHA, full CI results and deployment identifiers, backup/restore point and migration status. Review the existing deployment and connection checks (`deploy/check-sto-integration.sh` on ARH and `deploy/check-arh-integration.sh` on STO.ARH). Verify actual scheduler/worker execution, TLS and connection identity; neither script proves business integration.
 - Confirm tenant, connected station and original pairing, verify other tenants cannot view or mutate the request, and verify genuinely unconnected station still uses legacy ARH.
-- Configure approved `ARH_STO_TECH_RULES_JSON` rules for the tenant, current catalog and STO post eligibility/mapping, calendars and schedule capacity. Confirm explicit elapsed minutes with workshop owner; norm-hours are not elapsed minutes. Check technology order is server-derived. Record any missing real mappings as blockers, not passing defaults.
+- Configure approved `ARH_STO_TECH_RULES_JSON` rules for the tenant, current catalog and STO post eligibility/mapping, calendars and schedule capacity. For the first hold ARH derives minutes from saved norm-hours × quantity × 60 (ceil fractional minutes); STO rounds each operation up to 15 minutes. Without configured rules, saved row order is sequential. Check technology order is server-derived. Record any missing real mappings as blockers, not passing defaults.
 - Keep writes off until the paired deployment and readiness checklist are verified. Enable only under operator-approved change control with the existing `STO_ARH_RESERVATION_WRITES=1`, `ARH_STO_RESERVATION_FLOW=true` and `ARH_STO_RESERVATION_WORKER=true` flags after confirming the deployed release reads them; no flags changed by this PR. No reset of outstanding journals; reconcile outstanding holds before switching writes off; stopping further writes is not proof that existing reservations are released.
 
 ## End-to-end checks
 
 | Scenario | Expected evidence |
 | --- | --- |
-| Stage 1 UK chooses a free multi-post route | Actual eligible posts, prerequisites before dependent work, exact route and HELD receipt; physical schedule blocks capacity; ARH remains stage 1. |
+| Stage 1 UK sends the request to STO | Existing desired visit and works; no duplicate plan. Exact preferred time is selected automatically, otherwise UK chooses an alternative. Eligible posts, exact HELD receipt and blocked capacity; ARH remains stage 1 until verified hold, then normal transition to stage 2. |
 | Stage 1→2→3 ordinary approval | Same HELD reservation until final acceptance, no release on reversal 2→1 or 3→2 or 3→1 by itself. |
 | Time correction in 1, 2 and 3 | Old slot remains authoritative until verified atomic rebook; new route HELD, old capacity released after success; failed/conflicting move preserves old hold. |
 | Competing requests | No double booking; loser sees a conflict or no availability without premature stage advance. |

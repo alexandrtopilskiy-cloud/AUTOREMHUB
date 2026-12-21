@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createStoSchedulingApi, stoTimeRebookMode} from "../src/api/stoScheduling.js";
+import {createStoSchedulingApi, stoTimeRebookMode, routingSearch, exactRoutingOption} from "../src/api/stoScheduling.js";
 import {createRequestStore} from "../src/stores/requestStore.js";
 
 const key = "a".repeat(64), from = "2030-01-02T09:00:00Z", to = "2030-01-03T09:00:00Z";
@@ -91,4 +91,26 @@ test("configured stage-one plan sends only elapsed minutes and leaves dependenci
     const expected=[{operationId:"line1",durationMinutes:31,dependsOn:[]},{operationId:"line2",durationMinutes:45,dependsOn:[]}];
     assert.deepEqual(calls[0].body.operations,expected);
     assert.deepEqual(calls[1].body.operations,expected);
+});
+
+test("ordinary routing derives the plan on the server and only auto-selects exact desired time", async () => {
+    const calls = [];
+    const api = createStoSchedulingApi({request: async (path, opts) => {
+        calls.push({path, ...opts});
+        if (path.endsWith("sto-availability")) return {state:"connected", revision:5, advisory:true, utcOffset:180,
+            preferredStart:from, routes:[{selectionKey:key,start:from,end:"2030-01-02T11:00:00Z"}]};
+        return {state:"pending",revision:6,commandId:"cmd"};
+    }});
+    const p = await api.previewStoTime(request, routingSearch(request));
+    assert.equal(exactRoutingOption(p).selectionKey,key);
+    assert.equal(exactRoutingOption({...p,preferredStart:"2030-01-02T08:30:00Z"}),null);
+    assert.equal(exactRoutingOption({...p,routes:[]}),null);
+    p.confirmDeclinedStation = true;
+    await api.selectStoTime(request,p,key);
+    assert.equal(calls[0].body.routing,true);
+    assert.equal(calls[1].body.routing,true);
+    assert.equal(calls[1].body.confirmDeclinedStation,true);
+    assert.equal(calls[0].body.operations,undefined);
+    assert.equal(calls[1].body.operations,undefined);
+    assert.equal(calls[1].body.decision,undefined);
 });

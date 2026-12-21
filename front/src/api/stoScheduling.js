@@ -7,7 +7,7 @@ function validDate(value) {
     return typeof value === "string" && UTC.test(value) && Number.isFinite(Date.parse(value));
 }
 
-function planningInput(request, from, to, limit, operations) {
+function planningInput(request, from, to, limit, operations, routing = false) {
     if (!request?.id || !Number.isInteger(request.revision) || request.revision < 0
         || ![1, 2, 3].includes(request.stage) || stoTimeRebookMode(request) !== "select") {
         throw new Error("Выбор времени СТО недоступен. Обновите заявку.");
@@ -18,7 +18,10 @@ function planningInput(request, from, to, limit, operations) {
         throw new Error("Укажите период в UTC не более 31 дня.");
     }
     const planning = {revision: request.revision, from, to, limit};
-    if (request.stage === 1 && request.stoStageOneTiming.state !== 'held') {
+    if (routing) {
+        if (request.stage !== 1 || operations !== undefined) throw new Error('План работ формируется из заявки.');
+        planning.routing = true;
+    } else if (request.stage === 1 && request.stoStageOneTiming.state !== 'held') {
         const lines = request.works || [];
         if (!Array.isArray(operations) || !lines.length || lines.length > 50 || operations.length !== lines.length) {
             throw new Error('Укажите длительность каждой сохранённой работы.');
@@ -62,26 +65,43 @@ export function stoReservationStatus(request, submission) {
 
 export function stoReservationPendingMessage(request) {
     const intent = request?.stoReservationTransition;
+    if (intent?.kind === 'manager_advance') return 'Ожидается резервирование времени и передача заявки.';
     if (intent?.kind === 'station_reassignment') return 'Ожидается освобождение резерва прежней СТО.';
     if (intent?.action === 'confirm') return 'Ожидается подтверждение записи СТО.';
     if (intent?.action === 'release') return 'Ожидается освобождение резерва СТО.';
     return 'Перенос времени СТО обрабатывается.';
 }
 
+// Browser supplies only a valid envelope. ARH derives the actual UTC horizon
+// and preferred start from the saved visit in the service time zone.
+export function routingSearch(request) {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(request?.slot || '')) {
+        throw new Error('Укажите желаемое время визита.');
+    }
+    const start = Date.parse(request.slot + ':00Z');
+    if (!Number.isFinite(start)) throw new Error('Укажите желаемое время визита.');
+    return {from: new Date(start).toISOString(), to: new Date(start + 7 * DAY_MS).toISOString(), routing: true};
+}
+
+export function exactRoutingOption(preview) {
+    return preview?.routes?.find(route => Date.parse(route.start) === Date.parse(preview.preferredStart)) || null;
+}
+
 export function createStoSchedulingApi(http) {
     const path = (id, suffix) => `/requests/${encodeURIComponent(id)}/${suffix}`;
     return {
-        async previewStoTime(request, {from, to, limit = 10, operations}) {
+        async previewStoTime(request, {from, to, limit = 10, operations, routing = false}) {
             if (stoTimeRebookMode(request) !== "select") {
                 throw new Error("Выбор времени СТО недоступен. Обновите заявку.");
             }
-            const planning = planningInput(request, from, to, limit, operations);
+            const planning = planningInput(request, from, to, limit, operations, routing);
             const result = await http.request(path(request.id, "sto-availability"), {
                 method: "POST", body: planning,
             });
             if (result?.state !== "connected" || result.revision !== planning.revision
                 || result.advisory !== true || !Array.isArray(result.routes)
                 || result.routes.length > limit
+                || (routing && !validDate(result.preferredStart))
                 || !Number.isInteger(result.utcOffset) || result.utcOffset < -720 || result.utcOffset > 840
                 || result.routes.some(route => !VALID_KEY.test(route?.selectionKey || "")
                     || !validDate(route.start) || !validDate(route.end) || Date.parse(route.end) <= Date.parse(route.start))
@@ -91,6 +111,7 @@ export function createStoSchedulingApi(http) {
             // Keep the exact horizon and revision; never pass peer identity or
             // replacement metadata to the selection endpoint from the browser.
             return {requestId: request.id, stage: request.stage, ...planning,
+                ...(routing ? {preferredStart: result.preferredStart} : {}),
                 utcOffset: result.utcOffset, routes: result.routes.map(({selectionKey, start, end}) => ({selectionKey, start, end}))};
         },
 
@@ -100,10 +121,11 @@ export function createStoSchedulingApi(http) {
                 || !VALID_KEY.test(selectionKey || "") || !preview.routes?.some(route => route.selectionKey === selectionKey)) {
                 throw new Error("Выбранное время устарело. Обновите доступность СТО.");
             }
-            const planning = planningInput(request, preview.from, preview.to, preview.limit, preview.operations);
+            const planning = planningInput(request, preview.from, preview.to, preview.limit, preview.operations, preview.routing === true);
             const result = await http.request(path(request.id, "sto-reservation"), {
                 method: "POST", body: {...planning, selectionKey,
-                    ...(request.stage === 1 ? {} : {decision: "rescheduled", comment})},
+                    ...(preview.routing ? {confirmDeclinedStation: preview.confirmDeclinedStation === true}
+                        : request.stage === 1 ? {} : {decision: "rescheduled", comment})},
             });
             // HTTP 202 is a queued intent, not a finished decision. If the
             // response is absent or invalid, refresh the request before any retry.

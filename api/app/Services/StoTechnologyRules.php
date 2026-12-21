@@ -7,8 +7,8 @@ namespace App\Services;
 use App\Exceptions\ApiException;
 use JsonException;
 
-/** Server-owned, tenant-scoped precedence configuration; elapsed duration
- * remains explicit for a whole saved work line. No implicit norm conversion. */
+/** Server-owned, tenant-scoped precedence configuration.
+ * The availability service derives duration from saved norms. */
 final class StoTechnologyRules
 {
     /** A malformed deployment configuration must not silently enable manual planning. */
