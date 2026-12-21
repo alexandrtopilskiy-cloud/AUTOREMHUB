@@ -130,6 +130,7 @@ final class RepairRequestResource extends JsonResource
             'revision'               => $this->revision,
             'stage'                  => $this->stage->value,
             'stoReservationTransition' => $reservationTransition,
+            'stoProduction' => $dto->role === UserRole::Customer ? null : app(\App\Services\StoProductionOutbox::class)->status($this->resource),
             'stoTimeRebookMode'       => $timeRebookMode,
             'stoStageOneTiming'       => $stageOneTiming,
             'createdAt'              => $this->created_at->toISOString(),
