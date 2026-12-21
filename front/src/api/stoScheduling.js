@@ -29,7 +29,7 @@ function planningInput(request, from, to, limit, operations, routing = false) {
         const configured = request.stoStageOneTiming.planningMode === 'configured';
         const ids = new Set(lines.map(line => line.id));
         if (ids.size !== lines.length || operations.some(op => !ids.has(op.operationId)
-            || !Number.isInteger(op.durationMinutes) || op.durationMinutes < 1 || op.durationMinutes > 1440
+            || !Number.isInteger(op.durationMinutes) || op.durationMinutes < 1 || op.durationMinutes > 44640
             || !Array.isArray(op.dependsOn) || op.dependsOn.some(id => !ids.has(id) || id === op.operationId)
             || new Set(op.dependsOn).size !== op.dependsOn.length)
             || new Set(operations.map(op => op.operationId)).size !== lines.length) {
@@ -80,7 +80,12 @@ export function routingSearch(request) {
     }
     const start = Date.parse(request.slot + ':00Z');
     if (!Number.isFinite(start)) throw new Error('Укажите желаемое время визита.');
-    return {from: new Date(start).toISOString(), to: new Date(start + 7 * DAY_MS).toISOString(), routing: true};
+    return {from: new Date(start).toISOString(), to: new Date(start + 31 * DAY_MS).toISOString(), routing: true};
+}
+
+export function isMultiDayRoute(route, utcOffset) {
+    const date = value => new Date(Date.parse(value) + utcOffset * 60000).toISOString().slice(0, 10);
+    return date(route.start) !== date(route.end);
 }
 
 export function exactRoutingOption(preview) {

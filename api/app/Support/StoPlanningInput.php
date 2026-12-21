@@ -21,7 +21,7 @@ final class StoPlanningInput
             'operations' => ['sometimes', 'array', 'max:50'],
             'operations.*' => ['required', 'array:operationId,durationMinutes,dependsOn'],
             'operations.*.operationId' => ['required', 'uuid'],
-            'operations.*.durationMinutes' => ['required', 'integer', 'min:1', 'max:1440'],
+            'operations.*.durationMinutes' => ['required', 'integer', 'min:1', 'max:44640'],
             'operations.*.dependsOn' => ['sometimes', 'array', 'max:50'],
             'operations.*.dependsOn.*' => ['required', 'uuid'],
         ];

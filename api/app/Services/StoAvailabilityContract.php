@@ -26,6 +26,44 @@ final class StoAvailabilityContract
         return $date !== false && $date->format('Y-m-d\TH:i:s.v\Z') === $normalized ? (int) $date->format('Uv') : null;
     }
 
+    /** Validate working duration separately from continuous post occupancy. */
+    public static function validSegmentTiming(array $segment, ?int $utcOffset = null): bool
+    {
+        $start = self::utcMillis($segment['start'] ?? null);
+        $end = self::utcMillis($segment['end'] ?? null);
+        $minutes = $segment['reservedMinutes'] ?? null;
+        if ($start === null || $end === null || $end <= $start
+            || $end - $start > 31 * 86400000 || !is_int($minutes)
+            || $minutes < 15 || $minutes > 44640 || $minutes % 15 !== 0) {
+            return false;
+        }
+        if (!array_key_exists('workIntervals', $segment)) {
+            return $end - $start === $minutes * 60000;
+        }
+        $intervals = $segment['workIntervals'];
+        if (!is_array($intervals) || !array_is_list($intervals) || count($intervals) < 2 || count($intervals) > 32) {
+            return false;
+        }
+        $sum = 0;
+        $previous = null;
+        foreach ($intervals as $interval) {
+            if (!is_array($interval) || count($interval) !== 2) {
+                return false;
+            }
+            $from = self::utcMillis($interval['start'] ?? null);
+            $to = self::utcMillis($interval['end'] ?? null);
+            if ($from === null || $to === null || $to <= $from || $to > $end
+                || ($previous === null ? $from !== $start : $from <= $previous)
+                || ($to - $from) % 900000 !== 0
+                || ($utcOffset !== null && ($from + $utcOffset * 60000) % 900000 !== 0)) {
+                return false;
+            }
+            $sum += $to - $from;
+            $previous = $to;
+        }
+        return $previous === $end && $sum === $minutes * 60000;
+    }
+
     public static function validateHorizon(string $from, string $to): void
     {
         $start = self::utcMillis($from);
@@ -143,11 +181,11 @@ final class StoAvailabilityContract
                     && ($start + $data['utcOffset'] * 60000) % 900000 === 0
                     && ($segment['durationMinutes'] ?? null) === $operation['durationMinutes']
                     && ($segment['reservedMinutes'] ?? null) === $reserved
-                    && $stop - $start === $reserved * 60000);
+                    && self::validSegmentTiming($segment, $data['utcOffset']));
                 $seen[$segment['operationId']] = true;
                 $end = $stop;
                 $segments[] = array_intersect_key($segment, array_flip([
-                    'operationId', 'workplaceId', 'start', 'end', 'durationMinutes', 'reservedMinutes',
+                    'operationId', 'workplaceId', 'start', 'end', 'durationMinutes', 'reservedMinutes', 'workIntervals',
                 ]));
             }
             self::check($end === $routeEnd);
