@@ -46,21 +46,21 @@ final class StoProductionOutbox
     public static function diagnostic(?string $code): string
     {
         return match ($code) {
-            'manager_required' => 'Назначьте ответственного менеджера в записи STO.ARH.',
-            'mechanic_time_required' => 'Назначьте механиков и укажите фактическое время каждой работы в записи STO.ARH.',
-            'part_mapping_required' => 'Сопоставьте запчасти СТО с номенклатурой в записи STO.ARH.',
-            'invalid_manager' => 'Проверьте действующего ответственного менеджера в STO.ARH.',
-            'invalid_mechanic' => 'Проверьте действующих механиков в STO.ARH.',
-            'invalid_part_mapping' => 'Проверьте номенклатуру и единицы измерения в STO.ARH.',
-            'missing_vehicle_details' => 'Требуется сверка автомобиля в STO.ARH.',
+            'manager_required' => 'Назначьте ответственного менеджера в записи на СТО.',
+            'mechanic_time_required' => 'Назначьте механиков и укажите фактическое время каждой работы в записи на СТО.',
+            'part_mapping_required' => 'Сопоставьте запчасти СТО с номенклатурой в записи на СТО.',
+            'invalid_manager' => 'Проверьте действующего ответственного менеджера на СТО.',
+            'invalid_mechanic' => 'Проверьте действующих механиков на СТО.',
+            'invalid_part_mapping' => 'Проверьте номенклатуру и единицы измерения на СТО.',
+            'missing_vehicle_details' => 'Требуется сверка автомобиля на СТО.',
             'invalid_acceptance_time' => 'Требуется сверка даты приёмки автомобиля.',
             'invalid_work_amount', 'norm_out_of_range' => 'Требуется сверка нормы и суммы работ.',
             'invalid_part_amount', 'invalid_part_quantity' => 'Требуется сверка количества и стоимости запчастей.',
             'amount_mismatch' => 'Сумма заявки не совпадает с суммой строк. Требуется сверка.',
-            'production_snapshot_stale' => 'Сохраните изменения заявки и дождитесь синхронизации состава работ и запчастей с STO.ARH.',
-            'connection_unavailable', 'unauthorized', 'station_unavailable', 'production_disabled' => 'Производственная интеграция STO.ARH недоступна. Обратитесь к УК.',
-            'order_validation_failed' => 'STO.ARH не смог провести ЗН по штатным правилам. Требуется сверка.',
-            default => 'Не получено подтверждение STO.ARH. Проверьте соединение и повторите действие.',
+            'production_snapshot_stale' => 'Сохраните изменения заявки и дождитесь синхронизации состава работ и запчастей с СТО.',
+            'connection_unavailable', 'unauthorized', 'station_unavailable', 'production_disabled' => 'Связь с системой учёта СТО недоступна. Обратитесь к УК.',
+            'order_validation_failed' => 'Не удалось провести заказ-наряд на СТО. Требуется сверка.',
+            default => 'Не получено подтверждение от СТО. Проверьте соединение и повторите действие.',
         };
     }
 
@@ -79,7 +79,7 @@ final class StoProductionOutbox
         }
         $latest = $this->latest($request);
         if (!$latest || (int) $latest->binding_id !== (int) $binding->id || (int) $latest->stage !== $request->stage->value || $latest->status !== 'delivered') {
-            $this->conflict('STO_PRODUCTION_PENDING', $latest?->last_error_code ? self::diagnostic($latest->last_error_code) : 'Ожидается синхронизация производственного учёта STO.ARH. Обновите заявку.');
+            $this->conflict('STO_PRODUCTION_PENDING', $latest?->last_error_code ? self::diagnostic($latest->last_error_code) : 'Ожидается синхронизация с системой учёта СТО. Обновите заявку.');
         }
         $payload = json_decode($latest->payload, true, 64, JSON_THROW_ON_ERROR);
         if ($payload['snapshot'] !== self::snapshot($request)) {
@@ -107,10 +107,10 @@ final class StoProductionOutbox
         }
         $latest = $this->latest($request);
         if ($from->value >= 7 && $to < 7 && (int) ($latest?->stage ?? 0) === 7) {
-            $this->conflict('STO_PRODUCTION_RETURN_REQUIRED', 'Заказ-наряд передан в STO.ARH. Возврат требует отдельной процедуры корректировки.');
+            $this->conflict('STO_PRODUCTION_RETURN_REQUIRED', 'Заказ-наряд передан на СТО. Возврат требует отдельной процедуры корректировки.');
         }
         if ($from->value === 7 && $to > 7 && $latest && (int) $latest->stage === 7 && $latest->status !== 'delivered') {
-            $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается проведение заказ-наряда в STO.ARH. '.self::diagnostic($latest->last_error_code));
+            $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается проведение заказ-наряда на СТО. '.self::diagnostic($latest->last_error_code));
         }
         if ($from->value === 6 && $to === 7 && $latest && !config('sto_integration.production_flow')) {
             $this->conflict('STO_PRODUCTION_DISABLED', 'Производственная интеграция выключена. Включите её для завершения заявки.');
@@ -118,7 +118,7 @@ final class StoProductionOutbox
         if (in_array($from->value, [5, 6], true) && $to === $from->value + 1
             && config('sto_integration.production_flow') && ($binding = $this->binding($request))) {
             if (!$latest || (int) $latest->stage !== $from->value || $latest->status !== 'delivered') {
-                $this->conflict('STO_PRODUCTION_PENDING', $latest?->last_error_code ? self::diagnostic($latest->last_error_code) : 'Ожидается синхронизация производственного учёта STO.ARH. Обновите заявку.');
+                $this->conflict('STO_PRODUCTION_PENDING', $latest?->last_error_code ? self::diagnostic($latest->last_error_code) : 'Ожидается синхронизация с системой учёта СТО. Обновите заявку.');
             }
             if ($readiness === null || $readiness['binding'] !== (int) $binding->id || $readiness['outbox'] !== (int) $latest->id
                 || $readiness['snapshot'] !== self::snapshot($request)) {
@@ -190,7 +190,7 @@ final class StoProductionOutbox
         $snapshot = self::snapshot($request);
         $previous = $this->latest($request);
         if ($stage === 7 && (!$previous || (int) $previous->stage !== 6 || json_decode($previous->payload, true, 64, JSON_THROW_ON_ERROR)['snapshot'] !== $snapshot)) {
-            $this->conflict('STO_PRODUCTION_STALE_ESTIMATE', 'Состав заявки изменился после синхронизации. Сохраните изменения на этапе готовности и дождитесь сверки STO.ARH.');
+            $this->conflict('STO_PRODUCTION_STALE_ESTIMATE', 'Состав заявки изменился после синхронизации. Сохраните изменения на этапе готовности и дождитесь сверки с СТО.');
         }
         if ($previous && (int) $previous->stage === $stage && json_decode($previous->payload, true, 64, JSON_THROW_ON_ERROR)['snapshot'] === $snapshot) {
             return;
