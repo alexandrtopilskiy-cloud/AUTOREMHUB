@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Enums\RepairStage;
+use App\Enums\RequestDocumentType;
 use App\Exceptions\ApiException;
 use App\Models\RepairRequest;
 use App\Models\StoIntegration;
@@ -57,6 +58,7 @@ final class StoProductionOutbox
             'invalid_work_amount', 'norm_out_of_range' => 'Требуется сверка нормы и суммы работ.',
             'invalid_part_amount', 'invalid_part_quantity' => 'Требуется сверка количества и стоимости запчастей.',
             'amount_mismatch' => 'Сумма заявки не совпадает с суммой строк. Требуется сверка.',
+            'payment_amount_mismatch', 'payment_order_mismatch', 'payment_already_exists' => 'Требуется сверка счёта, заказ-наряда и оплаты на СТО.',
             'production_snapshot_stale' => 'Сохраните изменения заявки и дождитесь синхронизации состава работ и запчастей с СТО.',
             'connection_unavailable', 'unauthorized', 'station_unavailable', 'production_disabled' => 'Связь с системой учёта СТО недоступна. Обратитесь к УК.',
             'order_validation_failed' => 'Не удалось провести заказ-наряд на СТО. Требуется сверка.',
@@ -106,11 +108,17 @@ final class StoProductionOutbox
             return;
         }
         $latest = $this->latest($request);
-        if ($from->value >= 7 && $to < 7 && (int) ($latest?->stage ?? 0) === 7) {
+        if ($from->value === 10 && $to < 10 && (int) ($latest?->stage ?? 0) === 10) {
+            $this->conflict('STO_PAYMENT_RETURN_REQUIRED', 'Оплата передана на СТО. Возврат требует отдельной процедуры корректировки.');
+        }
+        if ($from->value >= 7 && $to < 7 && (int) ($latest?->stage ?? 0) >= 7) {
             $this->conflict('STO_PRODUCTION_RETURN_REQUIRED', 'Заказ-наряд передан на СТО. Возврат требует отдельной процедуры корректировки.');
         }
         if ($from->value === 7 && $to > 7 && $latest && (int) $latest->stage === 7 && $latest->status !== 'delivered') {
             $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается проведение заказ-наряда на СТО. '.self::diagnostic($latest->last_error_code));
+        }
+        if ($from->value === 9 && $to === 10 && $latest && (!config('sto_integration.production_flow') || (int) $latest->stage !== 7 || $latest->status !== 'delivered')) {
+            $this->conflict('STO_PRODUCTION_PENDING', 'Перед закрытием заявки необходимо подтверждение проведения заказ-наряда на СТО.');
         }
         if ($from->value === 6 && $to === 7 && $latest && !config('sto_integration.production_flow')) {
             $this->conflict('STO_PRODUCTION_DISABLED', 'Производственная интеграция выключена. Включите её для завершения заявки.');
@@ -180,6 +188,10 @@ final class StoProductionOutbox
     public function enqueue(RepairRequest $request, RepairStage $from): void
     {
         $stage = $request->stage->value;
+        if ($stage === 10 && $from->value === 9) {
+            $this->enqueuePayment($request);
+            return;
+        }
         if (!config('sto_integration.production_flow') || $stage < 4 || $stage > 7 || ($stage === 7 && $from->value !== 6)) {
             return;
         }
@@ -204,6 +216,48 @@ final class StoProductionOutbox
         DB::table(self::TABLE)->insert([
             'tenant_id' => $request->tenant_id, 'repair_request_id' => $request->id, 'binding_id' => $binding->id,
             'command_id' => $command, 'revision' => $request->revision, 'stage' => $stage,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'status' => 'pending', 'next_attempt_at' => now(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    }
+
+    /** The caller holds the request lock. A closed legacy request can be recovered explicitly. */
+    public function enqueuePayment(RepairRequest $request): void
+    {
+        if (!config('sto_integration.production_flow') || $request->stage !== RepairStage::Closed) {
+            $this->conflict('STO_PAYMENT_NOT_READY', 'Оплата синхронизируется только для закрытой заявки при включённой интеграции.');
+        }
+        $previous = $this->latest($request);
+        if (!$previous) {
+            return; // Legacy or unconnected request: do not create an order or payment.
+        }
+        if ((int) $previous->stage === 10) {
+            return; // Immutable payment command already queued, even if delivery is pending.
+        }
+        $binding = $this->binding($request);
+        if (!$binding || (int) $previous->binding_id !== (int) $binding->id || (int) $previous->stage !== 7
+            || $previous->status !== 'delivered' || !$previous->order_id || (int) $request->revision <= (int) $previous->revision) {
+            $this->conflict('STO_PAYMENT_NOT_READY', 'Требуется подтверждённый заказ-наряд на СТО.');
+        }
+        $snapshot = json_decode($previous->payload, true, 64, JSON_THROW_ON_ERROR)['snapshot'];
+        $invoice = $request->document(RequestDocumentType::StationInvoice);
+        if (!$invoice || !$invoice->paid_at || $invoice->amount === null || $invoice->paid_amount === null
+            || self::money($invoice->amount) !== $snapshot['amount']
+            || self::money($invoice->paid_amount) < $snapshot['amount']
+            || self::money($invoice->paid_amount) <= 0 || self::money($invoice->paid_amount) > 2147483647) {
+            $this->conflict('STO_PAYMENT_AMOUNT_MISMATCH', 'Проверьте сумму и дату оплаты счёта СТО и сумму проведённого заказ-наряда.');
+        }
+        $command = (string) Str::uuid();
+        $payload = [
+            'connectionId' => $binding->connection_id, 'requestId' => $request->uuid,
+            'commandId' => $command, 'revision' => (int) $request->revision, 'stage' => 10,
+            'occurredAt' => now()->toISOString(), 'snapshot' => $snapshot,
+            'payment' => ['orderId' => $previous->order_id, 'invoiceNumber' => (string) $invoice->number,
+                'amount' => self::money($invoice->paid_amount), 'paidAt' => $invoice->paid_at->toDateString()],
+        ];
+        DB::table(self::TABLE)->insert([
+            'tenant_id' => $request->tenant_id, 'repair_request_id' => $request->id, 'binding_id' => $binding->id,
+            'command_id' => $command, 'revision' => $request->revision, 'stage' => 10,
             'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'status' => 'pending', 'next_attempt_at' => now(),
             'created_at' => now(), 'updated_at' => now(),
         ]);

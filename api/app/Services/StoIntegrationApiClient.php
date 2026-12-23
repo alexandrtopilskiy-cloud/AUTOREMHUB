@@ -153,8 +153,9 @@ final class StoIntegrationApiClient
             }
         }
         $order = $data['orderId'] ?? null;
-        if (!array_key_exists('orderId', $data) || ($payload['stage'] === 7
+        if (!array_key_exists('orderId', $data) || (in_array($payload['stage'], [7, 10], true)
             ? !is_string($order) || !preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $order)
+                || ($payload['stage'] === 10 && $order !== ($payload['payment']['orderId'] ?? null))
             : $order !== null)) {
             return ['ok' => false, 'error' => 'invalid_receipt'];
         }
