@@ -229,8 +229,9 @@ final class RepairRequestService
         int $revision,
         string $action,
         callable $change,
+        ?array $productionReadiness = null,
     ): RepairRequest {
-        return DB::transaction(function () use ($userDto, $key, $revision, $action, $change): RepairRequest {
+        return DB::transaction(function () use ($userDto, $key, $revision, $action, $change, $productionReadiness): RepairRequest {
             $req = RepairRequest::resolveFor($userDto, $key, true);
             $this->documentLocks->assertAvailable($userDto, 'request', $req->uuid);
 
@@ -243,7 +244,7 @@ final class RepairRequestService
             $from = $req->stage;
             $result = $change($req) ?? [];
             $reservationOutbox->assertMutationResult($req, $from);
-            app(StoProductionOutbox::class)->assertTransition($req, $from);
+            app(StoProductionOutbox::class)->assertTransition($req, $from, $productionReadiness);
 
             $req->revision++;
             $req->save();
@@ -1581,13 +1582,25 @@ final class RepairRequestService
     public function transition(User $user, TransitionDto $dto): RepairRequest
     {
         $userDto = UserDto::fromUserModel($user);
+        $productionReadiness = null;
+        if ($dto->action === TransitionAction::Next && config('sto_integration.production_flow')) {
+            $candidate = RepairRequest::resolveFor($userDto, $dto->requestKey);
+            if (in_array($candidate->stage, [RepairStage::RepairInProgress, RepairStage::Ready], true)) {
+                if ($candidate->revision !== $dto->revision) {
+                    throw new ApiException(409, 'REVISION_CONFLICT', 'Заявка уже изменена другим пользователем');
+                }
+                $this->assertTransitionAllowed($candidate, $userDto, $dto->action, $dto->comment, $dto->attachmentIds);
+                $productionReadiness = app(StoProductionOutbox::class)->prepareReadiness($candidate);
+            }
+        }
 
         return $this->mutate(
             $userDto,
             $dto->requestKey,
             $dto->revision,
             $dto->action->value,
-            fn(RepairRequest $req) => $this->handleTransition($req, $userDto, $dto)
+            fn(RepairRequest $req) => $this->handleTransition($req, $userDto, $dto),
+            $productionReadiness,
         );
     }
 

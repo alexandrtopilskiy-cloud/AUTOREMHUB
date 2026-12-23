@@ -1723,4 +1723,41 @@ final class StoReservationOutboxTest extends TestCase
     }
 
 
+
+    public function test_production_readiness_blocks_completion_and_rechecks_snapshot_under_lock(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $confirmed = array_replace($f['receipt'], ['revision' => 4, 'state' => 'CONFIRMED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/confirm';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($confirmed)]);
+        $this->outbox()->deliverDue();
+        $f['repair']->forceFill(['revision' => 4, 'stage' => 3])->save();
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'confirm');
+        $this->outbox()->deliverDue();
+        config(['sto_integration.production_flow' => true]);
+        $r = $f['repair']->refresh();
+        $r->forceFill(['stage' => 5, 'revision' => 5])->save();
+        $production = app(\App\Services\StoProductionOutbox::class);
+        $production->enqueue($r, RepairStage::WaitingVehicle);
+        $row = DB::table('sto_production_outbox')->where('repair_request_id', $r->id)->first();
+        $this->expectConflict('STO_PRODUCTION_PENDING', fn () => $production->prepareReadiness($r));
+        DB::table('sto_production_outbox')->where('id', $row->id)->update(['status' => 'delivered']);
+        $payload = json_decode($row->payload, true);
+        $receipt = ['version' => 1, 'ready' => true, 'reservationId' => $confirmed['reservationId'],
+            'connectionId' => $payload['connectionId'], 'requestId' => $payload['requestId'],
+            'commandId' => $payload['commandId'], 'revision' => $payload['revision'], 'stage' => $payload['stage']];
+        $readinessPath = self::BASE.'/'.$confirmed['reservationId'].'/production/readiness';
+        Http::fake([$readinessPath => Http::sequence()->push(['error' => 'manager_required'], 409)->push($receipt)]);
+        $this->expectConflict('STO_PRODUCTION_NOT_READY', fn () => $production->prepareReadiness($r));
+        $proof = $production->prepareReadiness($r);
+        $r->stage = RepairStage::Ready;
+        $this->expectConflict('STO_PRODUCTION_NOT_READY', fn () => $production->assertTransition($r, RepairStage::RepairInProgress));
+        $production->assertTransition($r, RepairStage::RepairInProgress, $proof);
+        $r->data = array_replace($r->data, ['mileage' => '123456789']);
+        $this->expectConflict('STO_PRODUCTION_NOT_READY', fn () => $production->assertTransition($r, RepairStage::RepairInProgress, $proof));
+        $this->assertSame(5, $r->refresh()->stage->value);
+        $this->assertSame(1, DB::table('sto_production_outbox')->where('repair_request_id', $r->id)->count());
+    }
+
 }

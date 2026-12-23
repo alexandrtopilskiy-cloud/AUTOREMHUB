@@ -43,11 +43,66 @@ final class StoProductionOutbox
         throw new ApiException(409, $code, $message);
     }
 
+    public static function diagnostic(?string $code): string
+    {
+        return match ($code) {
+            'manager_required' => 'Назначьте ответственного менеджера в записи STO.ARH.',
+            'mechanic_time_required' => 'Назначьте механиков и укажите фактическое время каждой работы в записи STO.ARH.',
+            'part_mapping_required' => 'Сопоставьте запчасти СТО с номенклатурой в записи STO.ARH.',
+            'invalid_manager' => 'Проверьте действующего ответственного менеджера в STO.ARH.',
+            'invalid_mechanic' => 'Проверьте действующих механиков в STO.ARH.',
+            'invalid_part_mapping' => 'Проверьте номенклатуру и единицы измерения в STO.ARH.',
+            'missing_vehicle_details' => 'Требуется сверка автомобиля в STO.ARH.',
+            'invalid_acceptance_time' => 'Требуется сверка даты приёмки автомобиля.',
+            'invalid_work_amount', 'norm_out_of_range' => 'Требуется сверка нормы и суммы работ.',
+            'invalid_part_amount', 'invalid_part_quantity' => 'Требуется сверка количества и стоимости запчастей.',
+            'amount_mismatch' => 'Сумма заявки не совпадает с суммой строк. Требуется сверка.',
+            'production_snapshot_stale' => 'Сохраните изменения заявки и дождитесь синхронизации состава работ и запчастей с STO.ARH.',
+            'connection_unavailable', 'unauthorized', 'station_unavailable', 'production_disabled' => 'Производственная интеграция STO.ARH недоступна. Обратитесь к УК.',
+            'order_validation_failed' => 'STO.ARH не смог провести ЗН по штатным правилам. Требуется сверка.',
+            default => 'Не получено подтверждение STO.ARH. Проверьте соединение и повторите действие.',
+        };
+    }
+
+    /**
+     * Read-only remote preflight outside the request transaction. The locked
+     * mutation below must still match this binding, outbox row and snapshot.
+     */
+    public function prepareReadiness(RepairRequest $request): ?array
+    {
+        if (!config('sto_integration.production_flow') || !in_array($request->stage->value, [5, 6], true)) {
+            return null;
+        }
+        $binding = $this->binding($request);
+        if (!$binding) {
+            return null;
+        }
+        $latest = $this->latest($request);
+        if (!$latest || (int) $latest->binding_id !== (int) $binding->id || (int) $latest->stage !== $request->stage->value || $latest->status !== 'delivered') {
+            $this->conflict('STO_PRODUCTION_PENDING', $latest?->last_error_code ? self::diagnostic($latest->last_error_code) : 'Ожидается синхронизация производственного учёта STO.ARH. Обновите заявку.');
+        }
+        $payload = json_decode($latest->payload, true, 64, JSON_THROW_ON_ERROR);
+        if ($payload['snapshot'] !== self::snapshot($request)) {
+            $this->conflict('STO_PRODUCTION_STALE_ESTIMATE', self::diagnostic('production_snapshot_stale'));
+        }
+        $connection = StoIntegration::query()->where('tenant_id', $request->tenant_id)
+            ->where('connection_id', $binding->connection_id)->where('active', true)
+            ->whereNull('revoked_at')->whereNull('cancelling_at')->first();
+        if (!$connection || !is_string($connection->outgoing_token)) {
+            $this->conflict('STO_PRODUCTION_NOT_READY', self::diagnostic('connection_unavailable'));
+        }
+        $result = $this->client->productionReadiness($connection->outgoing_token, $binding->remote_reservation_id, $payload);
+        if (!$result['ok']) {
+            $this->conflict('STO_PRODUCTION_NOT_READY', self::diagnostic($result['error'] ?? null));
+        }
+        return ['binding' => (int) $binding->id, 'outbox' => (int) $latest->id, 'snapshot' => $payload['snapshot']];
+    }
+
     /** Called under the request lock before saving a workflow change. */
-    public function assertTransition(RepairRequest $request, RepairStage $from): void
+    public function assertTransition(RepairRequest $request, RepairStage $from, ?array $readiness = null): void
     {
         $to = $request->stage->value;
-        if ($from->value < 6 || $from->value === $to) {
+        if ($from->value < 5 || $from->value === $to) {
             return;
         }
         $latest = $this->latest($request);
@@ -55,14 +110,19 @@ final class StoProductionOutbox
             $this->conflict('STO_PRODUCTION_RETURN_REQUIRED', 'Заказ-наряд передан в STO.ARH. Возврат требует отдельной процедуры корректировки.');
         }
         if ($from->value === 7 && $to > 7 && $latest && (int) $latest->stage === 7 && $latest->status !== 'delivered') {
-            $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается проведение заказ-наряда в STO.ARH. Проверьте производственный учёт и обновите заявку.');
+            $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается проведение заказ-наряда в STO.ARH. '.self::diagnostic($latest->last_error_code));
         }
         if ($from->value === 6 && $to === 7 && $latest && !config('sto_integration.production_flow')) {
             $this->conflict('STO_PRODUCTION_DISABLED', 'Производственная интеграция выключена. Включите её для завершения заявки.');
         }
-        if ($from->value === 6 && $to === 7 && config('sto_integration.production_flow') && $this->binding($request)) {
-            if (!$latest || (int) $latest->stage !== 6 || $latest->status !== 'delivered') {
-                $this->conflict('STO_PRODUCTION_PENDING', 'Ожидается синхронизация готовности автомобиля со STO.ARH. Обновите заявку.');
+        if (in_array($from->value, [5, 6], true) && $to === $from->value + 1
+            && config('sto_integration.production_flow') && ($binding = $this->binding($request))) {
+            if (!$latest || (int) $latest->stage !== $from->value || $latest->status !== 'delivered') {
+                $this->conflict('STO_PRODUCTION_PENDING', $latest?->last_error_code ? self::diagnostic($latest->last_error_code) : 'Ожидается синхронизация производственного учёта STO.ARH. Обновите заявку.');
+            }
+            if ($readiness === null || $readiness['binding'] !== (int) $binding->id || $readiness['outbox'] !== (int) $latest->id
+                || $readiness['snapshot'] !== self::snapshot($request)) {
+                $this->conflict('STO_PRODUCTION_NOT_READY', 'Производственные данные изменились. Сохраните изменения, обновите заявку и повторите проверку.');
             }
         }
     }
@@ -158,7 +218,7 @@ final class StoProductionOutbox
         $oldest = DB::table(self::TABLE)->where('binding_id', $row->binding_id)->where('status', 'pending')->orderBy('revision')->first();
         return [
             'stage' => (int) $row->stage, 'status' => $oldest ? 'pending' : $row->status,
-            'error' => $oldest?->last_error_code, 'orderId' => $row->order_id,
+            'error' => $oldest?->last_error_code, 'errorMessage' => $oldest?->last_error_code ? self::diagnostic($oldest->last_error_code) : null, 'orderId' => $row->order_id,
         ];
     }
 
