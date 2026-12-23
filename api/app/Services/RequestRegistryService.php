@@ -188,7 +188,7 @@ final class RequestRegistryService
 
         $status = $this->fragments($filters['status'] ?? null);
         foreach ($status as $fragment) {
-            $query->where(function (Builder $q) use ($fragment): void {
+            $query->where(function (Builder $q) use ($fragment, $dto): void {
                 foreach ($this->statusCategories($dto->role) as [$text, $condition]) {
                     if (str_contains(mb_strtolower($text), $fragment)) {
                         $q->orWhere($condition);
