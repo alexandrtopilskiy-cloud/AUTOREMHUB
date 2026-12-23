@@ -1293,7 +1293,7 @@ onMounted(() => {
       <span><strong>{{ request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда STO.ARH.' : 'Производственный статус STO.ARH синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
       <button type="button" class="ghost-btn" :disabled="busy || dirty" @click="refreshStoTime">Обновить состояние</button>
     </div>
-    <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner" role="status">
+    <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner manager-parts-banner--success" role="status">
       <strong>Заказ-наряд в STO.ARH проведён.</strong>
     </div>
 

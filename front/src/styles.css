@@ -4389,4 +4389,9 @@ input.selection-checkbox, .excel-grid input.selection-checkbox { appearance: aut
   color: #8a3a00;
   font-size: 14px;
 }
+.manager-parts-banner--success {
+  border-left-color: #16803d;
+  background: #e2f4e9;
+  color: #155e35;
+}
 .parts-grid td.part-warehouse-cell { text-align: center; font-weight: 600; }
