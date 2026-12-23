@@ -173,19 +173,19 @@ const customerConfirmationAccepted = computed(() => props.user.role === 'custome
 const stoProductionPending = computed(() => props.request.stoProduction?.status === 'pending');
 const stoProductionBlocked = computed(() => stoProductionPending.value && [6, 7].includes(props.request.stage));
 const productionDiagnostic = computed(() => props.request.stoProduction?.errorMessage ?? ({
-  manager_required: 'Назначьте ответственного менеджера в записи STO.ARH.',
-  mechanic_time_required: 'Укажите механиков и фактическое время в записи STO.ARH.',
-  part_mapping_required: 'Сопоставьте запчасти СТО с номенклатурой в записи STO.ARH.',
-  invalid_part_mapping: 'Проверьте номенклатуру и единицы измерения в STO.ARH.',
-  invalid_mechanic: 'Проверьте действующих механиков в STO.ARH.',
-  invalid_manager: 'Проверьте действующего менеджера в STO.ARH.',
+  manager_required: 'Назначьте ответственного менеджера в записи на СТО.',
+  mechanic_time_required: 'Укажите механиков и фактическое время в записи на СТО.',
+  part_mapping_required: 'Сопоставьте запчасти СТО с номенклатурой в записи на СТО.',
+  invalid_part_mapping: 'Проверьте номенклатуру и единицы измерения на СТО.',
+  invalid_mechanic: 'Проверьте действующих механиков на СТО.',
+  invalid_manager: 'Проверьте действующего менеджера на СТО.',
   amount_mismatch: 'Сумма заявки не совпадает с суммой строк. Требуется сверка.',
-  order_validation_failed: 'STO.ARH не смог провести ЗН по штатным правилам. Требуется сверка.',
+  order_validation_failed: 'Не удалось провести заказ-наряд на СТО. Требуется сверка.',
   invalid_acceptance_time: 'Требуется сверка даты приёмки автомобиля.',
   invalid_work_amount: 'Требуется сверка нормы и суммы работ.',
   invalid_part_amount: 'Требуется сверка стоимости запчастей.',
-  missing_vehicle_details: 'Требуется сверка автомобиля в STO.ARH.',
-}[props.request.stoProduction?.error] ?? (props.request.stoProduction?.error ? 'Не получено подтверждение STO.ARH. Повтор выполняется автоматически.' : 'Синхронизация выполняется автоматически.')));
+  missing_vehicle_details: 'Требуется сверка автомобиля на СТО.',
+}[props.request.stoProduction?.error] ?? (props.request.stoProduction?.error ? 'Не получено подтверждение от СТО. Повтор выполняется автоматически.' : 'Синхронизация выполняется автоматически.')));
 async function refreshStoTime() {
   try { await props.perform('refreshStoTime'); } catch { /* родитель отображает ошибку */ }
 }
@@ -1290,15 +1290,15 @@ onMounted(() => {
     </div>
 
     <div v-if="stoProductionPending" class="manager-parts-banner" role="status">
-      <span><strong>{{ request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда STO.ARH.' : 'Производственный статус STO.ARH синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
+      <span><strong>{{ request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда на СТО.' : 'Производственный статус СТО синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
       <button type="button" class="ghost-btn" :disabled="busy || dirty" @click="refreshStoTime">Обновить состояние</button>
     </div>
     <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner manager-parts-banner--success" role="status">
-      <strong>Заказ-наряд в STO.ARH проведён.</strong>
+      <strong>Заказ-наряд на СТО проведён.</strong>
     </div>
 
     <div v-else-if="request.stoProduction && user.role === 'station' && [5, 6].includes(request.stage)" class="manager-parts-banner" role="status">
-      <span>Перед {{ request.stage === 5 ? 'завершением ремонта' : 'выдачей автомобиля' }} проверьте производственный учёт в записи STO.ARH: менеджер, механики, фактическое время и запчасти СТО. Проверка выполняется при переходе автоматически.</span>
+      <span>Перед {{ request.stage === 5 ? 'завершением ремонта' : 'выдачей автомобиля' }} проверьте производственный учёт в записи на СТО: менеджер, механики, фактическое время и запчасти СТО. Проверка выполняется при переходе автоматически.</span>
     </div>
 
     <!-- Вкладки ЗР: стартовая вкладка зависит от этапа -->
