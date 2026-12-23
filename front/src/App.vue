@@ -164,7 +164,10 @@ export default {
                         Array.isArray(value)
                             ? []
                             : typeof value === "boolean"
-                              ? (!this.active?.lockDenied && key.startsWith("canView") ? value : false)
+                              ? (!this.active?.lockDenied && (key.startsWith("canView")
+                                  || (key === 'requiresAction' && this.user.role === 'manager'
+                                      && this.current.stoReservationTransition?.action === 'confirm'
+                                      && this.current.stoReservationTransition?.status === 'needs_review')) ? value : false)
                               : value,
                     ],
                 ),
@@ -1721,7 +1724,10 @@ export default {
                 const result = await this.store.act(key, method, ...args);
                 // «Далее по маршруту», «Вернуть», «Согласовать» / «Не согласовано»:
                 // решение принято — ЗР закрывается у текущего пользователя.
-                if (this.store.stoTimeFenced(key)) {
+                if (method === 'customerSlotDecision' && args[0] === 'accepted' && result?.customerConfirmationAccepted === true) {
+                    this.removeTab(tabId);
+                    this.notify('Время визита согласовано. Дополнительных действий не требуется.');
+                } else if (this.store.stoTimeFenced(key)) {
                     this.notify(stoReservationPendingMessage(result));
                 } else if (CLOSING_ACTIONS.includes(method)) {
                     this.removeTab(tabId);

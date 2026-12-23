@@ -922,17 +922,55 @@ final class StoReservationOutboxTest extends TestCase
         $f = $this->terminalFixture('confirm');
         $url = '/api/requests/'.$f['repair']->uuid;
         $this->actingAs($f['customer']);
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonPath('counts.action', 1);
         $this->postJson($url.'/customer-slot-decision', [
             'revision' => 3, 'decision' => ApprovalDecision::Accepted->value, 'comment' => 'Время согласовано',
         ])->assertStatus(202)
             ->assertJsonPath('request.stage', 3)
             ->assertJsonPath('request.revision', 4)
             ->assertJsonPath('request.stoReservationTransition.status', 'pending')
-            ->assertJsonPath('request.stoReservationTransition.targetStage', 4);
+            ->assertJsonPath('request.stoReservationTransition.targetStage', 4)
+            ->assertJsonPath('request.customerConfirmationAccepted', true)
+            ->assertJsonPath('request.permissions.requiresAction', false)
+            ->assertJsonPath('request.permissions.canCustomerSlotDecide', false)
+            ->assertJsonPath('request.statusLabel', 'Время визита согласовано');
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonPath('counts.action', 0)->assertJsonCount(0, 'requests');
+        $this->getJson('/api/requests?scope=all&status='.urlencode('Время визита согласовано'))
+            ->assertOk()->assertJsonCount(1, 'requests')->assertJsonPath('requests.0.permissions.requiresAction', false);
         $this->getJson($url)->assertOk()->assertJsonPath('request.stoReservationTransition.status', 'pending');
         $this->assertSame(1, $this->outbox()->deliverDue());
         $this->getJson($url)->assertOk()->assertJsonPath('request.stage', 4)
-            ->assertJsonPath('request.revision', 5)->assertJsonPath('request.stoReservationTransition', null);
+            ->assertJsonPath('request.revision', 5)->assertJsonPath('request.stoReservationTransition', null)
+            ->assertJsonPath('request.customerConfirmationAccepted', false);
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonCount(0, 'requests');
+        $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED', fn () =>
+            $this->outbox()->assertTransitionReady($f['repair']->refresh(), RepairStage::CustomerApproval));
+    }
+
+    public function test_customer_confirmation_review_is_manager_action_not_customer_action(): void
+    {
+        $f = $this->terminalFixture('confirm', localFailure: true);
+        $this->requestTerminalDecision($f, 'confirm');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->terminalRow($f)->status);
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+
+        $url = '/api/requests/'.$f['repair']->uuid;
+        $this->actingAs($f['customer']);
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('request.customerConfirmationAccepted', true)
+            ->assertJsonPath('request.permissions.requiresAction', false);
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonPath('counts.action', 0);
+
+        $this->actingAs($f['manager']);
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('request.stoReservationTransition.status', 'needs_review')
+            ->assertJsonPath('request.permissions.requiresAction', true);
+        $this->getJson('/api/requests?scope=action')->assertOk()
+            ->assertJsonPath('counts.action', 1)
+            ->assertJsonPath('requests.0.id', $f['repair']->uuid)
+            ->assertJsonPath('requests.0.statusLabel', 'Требуется сверка записи СТО')
+            ->assertJsonPath('requests.0.permissions.requiresAction', true);
     }
 
     private function patchStation(array $f, string $stationId, array $extra = []): RepairRequest

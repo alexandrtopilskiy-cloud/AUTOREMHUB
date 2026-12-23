@@ -926,6 +926,14 @@ export function createRequestStore(api) {
                     } else {
                         await reconcileOrdinaryFailure(this, source, kind, version);
                         if (version !== this.generation) return;
+                        const observed = this.get(id);
+                        // Only the canonical server projection can acknowledge a
+                        // lost customer response. Keep the reservation fence.
+                        if (kind === 'stage_confirm' && observed?.revision > source.revision
+                            && observed.customerConfirmationAccepted === true) {
+                            this.saveError = "";
+                            return observed;
+                        }
                         this.saveError = "Ответ операции с резервом СТО не подтверждён. Проверьте состояние заявки перед повторным действием.";
                         throw new Error(this.saveError);
                     }

@@ -160,3 +160,15 @@ test("in-flight confirmation never overwrites a newer canonical request with old
     assert.equal(f.store.get("r1").revision,7);
     assert.equal(f.store.stoTimeFenced("r1"),false);
 });
+
+test("lost customer confirmation response with canonical acceptance finishes UI action without retry", async () => {
+    const f = fixture(customer);
+    f.remote({...pending(customer, "confirm"), customerConfirmationAccepted: true});
+    const result = await f.store.act("r1", "customerSlotDecision", "accepted");
+    assert.equal(result.customerConfirmationAccepted, true);
+    assert.equal(result.stage, 3);
+    assert.equal(f.store.stoTimeFenced("r1"), true);
+    assert.equal(f.store.saveError, "");
+    await assert.rejects(f.store.act("r1", "customerSlotDecision", "accepted"), /сверка/);
+    assert.deepEqual(f.calls.map(c=>c[0]), ["customerSlotDecision", "GET"]);
+});

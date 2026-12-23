@@ -169,6 +169,7 @@ async function routeAtDesiredTime(confirmDeclinedStation) {
   } finally { routingBusy.value = false; }
 }
 const stoTimeFenced = computed(() => !!stoTimeStatus.value);
+const customerConfirmationAccepted = computed(() => props.user.role === 'customer' && props.request.customerConfirmationAccepted === true);
 const stoProductionPending = computed(() => props.request.stoProduction?.status === 'pending');
 const stoProductionBlocked = computed(() => stoProductionPending.value && [6, 7].includes(props.request.stage));
 const productionDiagnostic = computed(() => ({
@@ -1272,7 +1273,10 @@ onMounted(() => {
       </p>
     </div>
 
-    <div v-if="stoTimeFenced" class="manager-parts-banner" role="status">
+    <div v-if="customerConfirmationAccepted" class="info-banner" role="status">
+      Время визита согласовано. Дополнительных действий не требуется.
+    </div>
+    <div v-else-if="stoTimeFenced" class="manager-parts-banner" role="status">
       <span v-if="stoTimeStatus === 'needs_review'">
         <strong>Требуется сверка операции с резервом СТО.</strong> Заявка заблокирована до устранения расхождения.
       </span>
@@ -1694,7 +1698,7 @@ onMounted(() => {
         </p>
 
         <p
-          v-if="isCustomer && request.stage === 3"
+          v-if="isCustomer && request.stage === 3 && !customerConfirmationAccepted"
           class="info-banner repair-consensus-banner"
         >
           Работы, запчасти и время визита согласованы УК и СТО. Подтвердите
@@ -2083,6 +2087,7 @@ onMounted(() => {
     </label>
     <!-- Переход -->
     <div
+      v-if="!customerConfirmationAccepted"
       class="route-action"
       :class="{ 'route-action-compact': isManager || isCustomer }"
     >
