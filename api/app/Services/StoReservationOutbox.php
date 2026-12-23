@@ -104,6 +104,12 @@ final class StoReservationOutbox
         return $query->first();
     }
 
+    /** Used only to hide an invalid pre-arrival return in the editor. */
+    public function hasConfirmedReservation(RepairRequest $request): bool
+    {
+        return $this->binding($request)?->remote_state === 'CONFIRMED';
+    }
+
     private function hasUnresolved(RepairRequest $request): bool
     {
         return DB::table(self::COMMANDS)->where('repair_request_id', $request->id)

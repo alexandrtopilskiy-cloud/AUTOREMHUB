@@ -9,6 +9,7 @@ use App\Enums\UserRole;
 use App\Services\RepairRequestCalculator;
 use App\Services\RepairRequestService;
 use App\Services\StoReservationOutbox;
+use App\Services\StoCustomerConfirmation;
 use App\Services\Workflow;
 use App\Services\WorkChangeService;
 use App\Support\AgentDiscount;
@@ -69,6 +70,12 @@ final class RepairRequestResource extends JsonResource
         $permissions = Workflow::permissions($this->resource, $dto);
         $reservationOutbox = app(StoReservationOutbox::class);
         $reservationTransition = $reservationOutbox->terminalTransitionSnapshot($this->resource);
+        $confirmation = StoCustomerConfirmation::fromTransition($reservationTransition, $this->resource->stage);
+        $permissions = StoCustomerConfirmation::permissions($permissions, $dto->role, $confirmation);
+        if ($permissions['canReturn'] && $this->resource->stage === RepairStage::WaitingVehicle
+            && $reservationOutbox->hasConfirmedReservation($this->resource)) {
+            $permissions['canReturn'] = false;
+        }
         // Presentation only; the selection endpoint still checks access, identity and revision.
         $canChooseTime = $user->hasPlatformAccess() && (
             ($permissions['canStationDecide'] && $station !== null
@@ -79,7 +86,9 @@ final class RepairRequestResource extends JsonResource
                 && in_array('requests.view', $user->access_rights ?? [], true))
         );
         $timeRebookMode = null;
-        if ($canChooseTime) {
+        if ($dto->role === UserRole::Customer && $confirmation !== null) {
+            $timeRebookMode = 'blocked';
+        } elseif ($canChooseTime) {
             $timeRebookMode = match (true) {
                 $reservationTransition !== null => 'blocked',
                 !$reservationOutbox->requiresDecisionRebook($this->resource) => 'legacy',
@@ -130,6 +139,7 @@ final class RepairRequestResource extends JsonResource
             'revision'               => $this->revision,
             'stage'                  => $this->stage->value,
             'stoReservationTransition' => $reservationTransition,
+            'customerConfirmationAccepted' => $dto->role === UserRole::Customer && $confirmation !== null,
             'stoProduction' => $dto->role === UserRole::Customer ? null : app(\App\Services\StoProductionOutbox::class)->status($this->resource),
             'stoTimeRebookMode'       => $timeRebookMode,
             'stoStageOneTiming'       => $stageOneTiming,
@@ -138,8 +148,8 @@ final class RepairRequestResource extends JsonResource
             'estimateVersion'        => $this->estimate_version,
             'reviewContext'          => $this->review_context?->value,
             'declinedStationIds'     => $this->data['declinedStationIds'] ?? [],
-            'statusLabel'            => Workflow::statusLabel($this->resource),
-            'ownerLabel'             => Workflow::ownerLabel($this->resource),
+            'statusLabel'            => $confirmation === null ? Workflow::statusLabel($this->resource) : StoCustomerConfirmation::label($dto->role, $confirmation),
+            'ownerLabel'             => $confirmation === null ? Workflow::ownerLabel($this->resource) : 'УК',
             'workChange'             => app(WorkChangeService::class)->present($this->resource, $dto),
             'reviewBaselineVersion'  => $this->review_baseline_version,
             'estimateChangedSinceReview' => app(RepairRequestService::class)->estimateChangedSinceReview($this->resource),
