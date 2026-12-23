@@ -188,7 +188,7 @@ final class StoProductionOutbox
     public function enqueue(RepairRequest $request, RepairStage $from): void
     {
         $stage = $request->stage->value;
-        if ($stage === 10 && $from->value === 9) {
+        if (config('sto_integration.production_flow') && $stage === 10 && $from->value === 9) {
             $this->enqueuePayment($request);
             return;
         }
