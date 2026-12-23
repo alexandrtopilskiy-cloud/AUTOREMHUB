@@ -939,7 +939,7 @@ export function createRequestStore(api) {
                     }
                 }
                 this.saveError = e.message;
-                if (e.status === 409) this.conflict = { id };
+                if (e.status === 409 && !String(e.details?.error?.code ?? '').startsWith('STO_PRODUCTION_')) this.conflict = { id };
                 throw e;
             } finally {
                 if (version === this.generation) this.busy = false;

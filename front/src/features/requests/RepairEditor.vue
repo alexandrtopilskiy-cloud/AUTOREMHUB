@@ -172,7 +172,7 @@ const stoTimeFenced = computed(() => !!stoTimeStatus.value);
 const customerConfirmationAccepted = computed(() => props.user.role === 'customer' && props.request.customerConfirmationAccepted === true);
 const stoProductionPending = computed(() => props.request.stoProduction?.status === 'pending');
 const stoProductionBlocked = computed(() => stoProductionPending.value && [6, 7].includes(props.request.stage));
-const productionDiagnostic = computed(() => ({
+const productionDiagnostic = computed(() => props.request.stoProduction?.errorMessage ?? ({
   manager_required: 'Назначьте ответственного менеджера в записи STO.ARH.',
   mechanic_time_required: 'Укажите механиков и фактическое время в записи STO.ARH.',
   part_mapping_required: 'Сопоставьте запчасти СТО с номенклатурой в записи STO.ARH.',
@@ -1295,6 +1295,10 @@ onMounted(() => {
     </div>
     <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner" role="status">
       <strong>Заказ-наряд в STO.ARH проведён.</strong>
+    </div>
+
+    <div v-else-if="request.stoProduction && user.role === 'station' && [5, 6].includes(request.stage)" class="manager-parts-banner" role="status">
+      <span>Перед {{ request.stage === 5 ? 'завершением ремонта' : 'выдачей автомобиля' }} проверьте производственный учёт в записи STO.ARH: менеджер, механики, фактическое время и запчасти СТО. Проверка выполняется при переходе автоматически.</span>
     </div>
 
     <!-- Вкладки ЗР: стартовая вкладка зависит от этапа -->

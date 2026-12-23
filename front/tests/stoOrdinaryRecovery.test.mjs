@@ -172,3 +172,13 @@ test("lost customer confirmation response with canonical acceptance finishes UI 
     await assert.rejects(f.store.act("r1", "customerSlotDecision", "accepted"), /сверка/);
     assert.deepEqual(f.calls.map(c=>c[0]), ["customerSlotDecision", "GET"]);
 });
+
+ test("production prerequisite rejection keeps stage and does not show revision conflict", async () => {
+    const row={...held,stage:5,stoStageOneTiming:null,stoProduction:{stage:5,status:"delivered"}};
+    const f=fixture(row);
+    f.write(async()=>{throw Object.assign(new Error("Назначьте менеджера"),{status:409,details:{error:{code:"STO_PRODUCTION_NOT_READY"}}});});
+    await assert.rejects(f.store.act("r1","transition","next"),/Назначьте менеджера/);
+    assert.equal(f.store.get("r1").stage,5);
+    assert.equal(f.store.conflict,null);
+    assert.deepEqual(f.calls.map(c=>c[0]),["transition"]);
+});
