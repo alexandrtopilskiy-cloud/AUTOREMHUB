@@ -225,6 +225,8 @@ final class StoAvailabilityTest extends TestCase
     {
         $this->enableReservationFlow();
         $f = $this->fixture();
+        $f['stationUser']->forceFill(['access_rights' => ['requests.view', 'requests.station']])->save();
+        $f['customer']->forceFill(['access_rights' => ['requests.view']])->save();
         $vehicle = \App\Models\Vehicle::factory()->create([
             'tenant_id' => $f['tenant']->id, 'organization_id' => $f['repair']->customer_organization_id,
             'make' => 'Toyota', 'model' => 'Camry', 'vin' => 'XW7BF4FK20S000098', 'plate_normalized' => 'У114СТ198',
