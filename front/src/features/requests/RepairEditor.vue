@@ -1290,8 +1290,11 @@ onMounted(() => {
     </div>
 
     <div v-if="stoProductionPending" class="manager-parts-banner" role="status">
-      <span><strong>{{ request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда на СТО.' : 'Производственный статус СТО синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
+      <span><strong>{{ request.stoProduction.stage === 10 ? 'Оплата на СТО синхронизируется.' : request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда на СТО.' : 'Производственный статус СТО синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
       <button type="button" class="ghost-btn" :disabled="busy || dirty" @click="refreshStoTime">Обновить состояние</button>
+    </div>
+    <div v-else-if="request.stoProduction?.stage === 10 && request.stoProduction.status === 'delivered'" class="manager-parts-banner manager-parts-banner--success" role="status">
+      <strong>Оплата на СТО проведена.</strong>
     </div>
     <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner manager-parts-banner--success" role="status">
       <strong>Заказ-наряд на СТО проведён.</strong>
@@ -2347,5 +2350,3 @@ onMounted(() => {
     />
   </section>
 </template>
-
-
