@@ -222,6 +222,7 @@ final class StoReservationOutbox
                 'revision' => (int) $binding->remote_revision,
             ],
             'operations' => $payload['availability']['operations'],
+            'matchesWork' => $previous->work_snapshot_hash === $this->workSnapshotHash($request),
             'route' => self::decode($binding->remote_route),
         ];
     }
@@ -233,13 +234,18 @@ final class StoReservationOutbox
         if (!$replacement) {
             return 'hold';
         }
-        // STO rebook preserves operation identity, order and elapsed
-        // durations. A change to the work plan needs a different flow.
-        if ($replacement['operations'] !== $availability['operations']
-            || array_column($replacement['route']['segments'], 'operationId') !== array_column($route['segments'], 'operationId')) {
+        // A server-derived plan replacement is only allowed in manager
+        // routing. Ordinary time decisions keep the exact saved operation set.
+        $replacePlan = ($availability['replacePlan'] ?? false) === true;
+        if ($replacePlan && ($request->stage !== RepairStage::ManagerRouting
+            || ($replacement['matchesWork'] && $replacement['operations'] === $availability['operations']))) {
             $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
         }
-        if ($replacement['route'] == $route) {
+        if (!$replacePlan && ($replacement['operations'] !== $availability['operations']
+            || array_column($replacement['route']['segments'], 'operationId') !== array_column($route['segments'], 'operationId'))) {
+            $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
+        }
+        if (!$replacePlan && $replacement['route'] == $route) {
             $this->conflict('STO_RESERVATION_ROUTE_UNCHANGED');
         }
         return 'rebook';
@@ -768,6 +774,10 @@ final class StoReservationOutbox
             }
             $commandId = $previous?->command_id ?? (string) Str::uuid();
             $placement = in_array($action, ['hold', 'rebook'], true);
+            if (($availability['replacePlan'] ?? false) && ($action !== 'rebook' || $stage !== 1
+                || !self::isManagerAdvance($transitionIntent))) {
+                $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
+            }
             $reservationId = $previous ? $previous->reservation_id : ($action === 'hold' ? null : $binding?->remote_reservation_id);
             $currentRoute = $placement ? null : ($previous ? self::decode($previous->current_route) : self::decode($binding?->remote_route));
             if ($placement) {

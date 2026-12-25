@@ -80,6 +80,12 @@ final class StoReservationSelectionService
                 $request->planned_completion_at = CarbonImmutable::parse($route['end']);
                 $intent = $routing ? $this->requests->prepareManagerAdvance($request,
                     UserDto::fromUserModel($currentUser), (bool) ($input['confirmDeclinedStation'] ?? false)) : null;
+                // A revised estimate goes directly from UK to the customer.
+                // Keep the new STO-proposed time on that approval; otherwise
+                // the customer would have no stationSlot to accept.
+                if (($intent['targetStage'] ?? null) === 3) {
+                    $request->data = array_replace($request->data, ['stationSlot' => $slot]);
+                }
                 return [
                     'comment' => 'Выбрано время СТО; ожидается резервирование',
                     'after' => function () use ($request, $action, $selection, $route, $intent, &$commandId): void {

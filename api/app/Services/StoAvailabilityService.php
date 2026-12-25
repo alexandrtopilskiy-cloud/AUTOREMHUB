@@ -148,7 +148,7 @@ final class StoAvailabilityService
             throw new ApiException(503, 'STO_AVAILABILITY_UNAVAILABLE', 'Не удалось получить доступность подключённой СТО.');
         }
         $result = StoAvailabilityContract::decode($response, $before['payload']);
-        if ($before['replacement'] !== null) {
+        if ($before['replacement'] !== null && !($before['payload']['replacePlan'] ?? false)) {
             $prior = $before['replacement']['route'];
             $order = array_column($prior['segments'], 'operationId');
             foreach ($result['routes'] as $candidate) {
@@ -254,9 +254,11 @@ final class StoAvailabilityService
         if ($lines->isEmpty() || $lines->count() > 50) {
             throw new ApiException(422, 'STO_PLANNING_LIMIT', 'Для планирования сохраните от 1 до 50 работ.');
         }
-        // Initial operation lengths are derived from saved norms; existing holds retain their plan.
+        // Ordinary time corrections retain the stored operation plan. The
+        // manager routing action rebuilds it from the saved revised estimate.
+        $replan = $replacement !== null && ($input['routing'] ?? false);
         $submitted = $input['operations'] ?? null;
-        if ($submitted === null && $replacement !== null) {
+        if ($submitted === null && $replacement !== null && !$replan) {
             $submitted = array_map(
                 static fn (array $op): array => array_intersect_key($op, array_flip(['operationId', 'durationMinutes', 'dependsOn'])),
                 $replacement['operations'],
@@ -287,10 +289,10 @@ final class StoAvailabilityService
             }
             $codesByLine[$line->uuid] = $type->code;
         }
-        // The saved plan remains authoritative for a replacement. For a first
-        // hold, configured precedence is always server-derived.
-        $automatic = $replacement === null ? StoTechnologyRules::dependencies($tenantId, $codesByLine) : null;
-        if ($replacement === null && $automatic === null) {
+        // Ordinary rebooks keep saved dependencies. New or revised work
+        // plans derive them from the current configured technology rules.
+        $automatic = ($replacement === null || $replan) ? StoTechnologyRules::dependencies($tenantId, $codesByLine) : null;
+        if (($replacement === null || $replan) && $automatic === null) {
             $automatic = [];
             $previous = null;
             foreach ($lines as $line) {
@@ -342,7 +344,9 @@ final class StoAvailabilityService
             }
         }
 
-        if ($replacement !== null && $operations !== $replacement['operations']) {
+        $changedPlan = $replacement !== null && ($operations !== $replacement['operations']
+            || ($replan && !$replacement['matchesWork']));
+        if ($changedPlan && !$replan) {
             throw new ApiException(409, 'STO_RESERVATION_OPERATION_SET_CHANGED', 'Состав работ резерва изменился. Перенос времени невозможен.');
         }
         return [
@@ -356,7 +360,7 @@ final class StoAvailabilityService
                 'connectionId' => $connection->connection_id,
                 'from' => $input['from'], 'to' => $input['to'], 'limit' => (int) ($input['limit'] ?? 10),
                 'operations' => $operations,
-            ],
+            ] + ($changedPlan ? ['replacePlan' => true] : []),
         ];
     }
 }
