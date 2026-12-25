@@ -104,7 +104,8 @@ final class StoReservationContract
 
     private static function placement(mixed $availability, array $route): string
     {
-        self::check(is_array($availability) && self::keys($availability, ['connectionId', 'from', 'to', 'limit', 'operations'])
+        self::check(is_array($availability) && self::keys($availability, array_merge(['connectionId', 'from', 'to', 'limit', 'operations'], array_key_exists('replacePlan', $availability) ? ['replacePlan'] : []))
+            && (!array_key_exists('replacePlan', $availability) || $availability['replacePlan'] === true)
             && self::uuid($availability['connectionId'])
             && is_int($availability['limit']) && $availability['limit'] >= 1 && $availability['limit'] <= 20
             && is_array($availability['operations']) && array_is_list($availability['operations'])
@@ -169,6 +170,7 @@ final class StoReservationContract
             self::check($currentRoute === null);
             $route = self::route($payload['route'], true);
             $connectionId = self::placement($payload['availability'], $route);
+            self::check(!isset($payload['availability']['replacePlan']) || $action === 'rebook');
         } else {
             self::check(self::uuid($payload['connectionId']) && $currentRoute !== null);
             $route = self::route($currentRoute, true);
