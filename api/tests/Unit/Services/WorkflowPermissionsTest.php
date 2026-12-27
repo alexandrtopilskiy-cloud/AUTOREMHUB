@@ -33,6 +33,7 @@ final class WorkflowPermissionsTest extends TestCase
             'Подтверждение оплаты Заказчика',
             'Оплата в СТО',
             'Заявка на ремонт закрыта',
+            'Не выполнена',
         ], Workflow::STAGES);
         $this->assertCount(count(Workflow::STAGES), Workflow::OWNERS);
     }
@@ -158,11 +159,16 @@ final class WorkflowPermissionsTest extends TestCase
 
     public function test_closed_request_has_no_route_action(): void
     {
-        foreach (self::ROLES as $role) {
-            $permissions = $this->permissions(RepairStage::Closed->value, $role);
+        foreach ([RepairStage::Closed, RepairStage::NotPerformed] as $stage) {
+            foreach (self::ROLES as $role) {
+                $permissions = $this->permissions($stage->value, $role);
 
-            $this->assertFalse($permissions['canAdvance']);
-            $this->assertFalse($permissions['canReturn']);
+                $this->assertFalse($permissions['canAdvance']);
+                $this->assertFalse($permissions['canReturn']);
+                $this->assertFalse($permissions['canGenerateDocuments']);
+                $this->assertFalse($permissions['canMarkCustomerPayment']);
+                $this->assertFalse($permissions['canMarkStationPayment']);
+            }
         }
     }
 
