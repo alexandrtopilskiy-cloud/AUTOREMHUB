@@ -17,6 +17,7 @@ enum RepairStage: int
     case CustomerPayment = 8;
     case StationPayment = 9;
     case Closed = 10;
+    case NotPerformed = 11;
 
     public function label(): string
     {
@@ -32,6 +33,7 @@ enum RepairStage: int
             self::CustomerPayment => 'Подтверждение оплаты Заказчика',
             self::StationPayment => 'Оплата в СТО',
             self::Closed => 'Заявка на ремонт закрыта',
+            self::NotPerformed => 'Не выполнена',
         };
     }
 
@@ -46,13 +48,13 @@ enum RepairStage: int
             self::Draft, self::CustomerApproval => UserRole::Customer,
             self::ManagerRouting, self::Issued, self::CustomerPayment, self::StationPayment => UserRole::Manager,
             self::StationApproval, self::WaitingVehicle, self::RepairInProgress, self::Ready => UserRole::Station,
-            self::Closed => null,
+            self::Closed, self::NotPerformed => null,
         };
     }
 
     public function next(): ?self
     {
-        return self::tryFrom($this->value + 1);
+        return $this->isClosed() ? null : self::tryFrom($this->value + 1);
     }
 
     public function isDraft(): bool
@@ -62,17 +64,17 @@ enum RepairStage: int
 
     public function isClosed(): bool
     {
-        return $this === self::Closed;
+        return $this === self::Closed || $this === self::NotPerformed;
     }
 
     public function canReturn(): bool
     {
-        return !$this->isDraft();
+        return !$this->isDraft() && $this !== self::NotPerformed;
     }
 
     public function previous(): ?self
     {
-        return self::tryFrom($this->value - 1);
+        return $this === self::NotPerformed ? null : self::tryFrom($this->value - 1);
     }
 
     public function isBefore(self $stage): bool
@@ -117,3 +119,4 @@ enum RepairStage: int
         return array_column(self::reportStages(), 'value');
     }
 }
+

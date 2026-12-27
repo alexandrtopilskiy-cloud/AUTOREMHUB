@@ -192,9 +192,35 @@ final class StoAvailabilityContract
             $routes[] = ['start' => $route['start'], 'end' => $route['end'], 'segments' => $segments];
         }
 
+        $capabilities = [];
+        if (isset($data['capabilities'])) {
+            $catalog = $data['capabilities'];
+            self::check(is_array($catalog) && is_int($catalog['dayStart'] ?? null)
+                && is_int($catalog['dayEnd'] ?? null) && $catalog['dayStart'] >= 0
+                && $catalog['dayEnd'] <= 1440 && $catalog['dayEnd'] > $catalog['dayStart']
+                && is_bool($catalog['truncated'] ?? null) && is_array($catalog['posts'] ?? null)
+                && array_is_list($catalog['posts']) && count($catalog['posts']) <= 100);
+            $posts = [];
+            foreach ($catalog['posts'] as $post) {
+                self::check(is_array($post) && is_string($post['id'] ?? null)
+                    && preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $post['id']) === 1
+                    && is_string($post['name'] ?? null) && mb_strlen($post['name']) <= 255
+                    && is_array($post['groups'] ?? null) && array_is_list($post['groups'])
+                    && count($post['groups']) <= 100);
+                foreach ($post['groups'] as $group) {
+                    self::check(is_string($group) && mb_strlen($group) <= 255);
+                }
+                $posts[] = ['id' => $post['id'], 'name' => $post['name'], 'groups' => $post['groups']];
+            }
+            $capabilities = ['capabilities' => [
+                'dayStart' => $catalog['dayStart'], 'dayEnd' => $catalog['dayEnd'],
+                'truncated' => $catalog['truncated'], 'posts' => $posts,
+            ]];
+        }
         return [
             'version' => 1, 'connectionId' => $payload['connectionId'], 'advisory' => true,
             'generatedAt' => $data['generatedAt'], 'utcOffset' => $data['utcOffset'], 'routes' => $routes,
-        ];
+        ] + $capabilities;
     }
 }
+

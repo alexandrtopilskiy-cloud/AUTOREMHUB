@@ -65,6 +65,7 @@ export function stoReservationStatus(request, submission) {
 
 export function stoReservationPendingMessage(request) {
     const intent = request?.stoReservationTransition;
+    if (intent?.kind === 'expiry') return 'Срок согласования истёк. Освобождается резерв СТО.';
     if (intent?.kind === 'manager_advance') return 'Ожидается резервирование времени и передача заявки.';
     if (intent?.kind === 'station_reassignment') return 'Ожидается освобождение резерва прежней СТО.';
     if (intent?.action === 'confirm') return 'Ожидается подтверждение записи СТО.';
@@ -117,7 +118,10 @@ export function createStoSchedulingApi(http) {
             // replacement metadata to the selection endpoint from the browser.
             return {requestId: request.id, stage: request.stage, ...planning,
                 ...(routing ? {preferredStart: result.preferredStart} : {}),
-                utcOffset: result.utcOffset, routes: result.routes.map(({selectionKey, start, end}) => ({selectionKey, start, end}))};
+                utcOffset: result.utcOffset, ...(result.capabilities ? {capabilities: result.capabilities} : {}),
+                routes: result.routes.map(({selectionKey, start, end, segments}) => ({selectionKey, start, end,
+                    ...(result.capabilities ? {postNames: [...new Set((segments || []).map(segment =>
+                        result.capabilities.posts.find(post => post.id === segment.workplaceId)?.name).filter(Boolean))]} : {})}))};
         },
 
         async selectStoTime(request, preview, selectionKey, comment = "") {
@@ -142,4 +146,5 @@ export function createStoSchedulingApi(http) {
         },
     };
 }
+
 

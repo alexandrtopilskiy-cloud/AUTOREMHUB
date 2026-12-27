@@ -117,8 +117,8 @@ const showRepairBlock = computed(
   () =>
     !isCustomer.value ||
     (props.request.permissions?.canViewRepairEstimate ??
-      (props.request.stage >= 3 ||
-        props.request.statusPeriods?.some((row) => Number(row.stage) >= 3))),
+      ((props.request.stage >= 3 && props.request.stage !== 11) ||
+        props.request.statusPeriods?.some((row) => Number(row.stage) >= 3 && Number(row.stage) !== 11))),
 );
 function deferSelected(kind) {
   emit('defer-recommendations', {
@@ -136,6 +136,8 @@ const stageOneManager = computed(() => props.user.role === 'manager' && props.re
   && (props.request.stoStageOneTiming != null || props.request.permissions?.editableFields?.includes('slot')));
 const stageOneMode = computed(() => stageOneManager.value ? stoTimeRebookMode(props.request) : 'legacy');
 const routingPreview = ref(null);
+const routingInspection = ref(false);
+const workdayTime = minutes => String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
 const routingError = ref('');
 const routingBusy = ref(false);
 const stageOneNeedsHold = computed(() => stageOneManager.value && stageOneMode.value === 'select'
@@ -151,7 +153,7 @@ async function submitRoutingOption(preview, selectionKey) {
   catch { /* родитель отображает ошибку; повторный POST не выполняется */ }
 }
 
-async function routeAtDesiredTime(confirmDeclinedStation) {
+async function routeAtDesiredTime(confirmDeclinedStation, inspectOnly = false) {
   if (routingBusy.value) return;
   routingBusy.value = true;
   routingError.value = '';
@@ -162,7 +164,8 @@ async function routeAtDesiredTime(confirmDeclinedStation) {
         || stageOneMode.value !== 'select') return;
     preview.confirmDeclinedStation = confirmDeclinedStation === true;
     const exact = exactRoutingOption(preview);
-    if (exact && !isMultiDayRoute(exact, preview.utcOffset)) await submitRoutingOption(preview, exact.selectionKey);
+    routingInspection.value = inspectOnly;
+    if (!inspectOnly && exact && !isMultiDayRoute(exact, preview.utcOffset)) await submitRoutingOption(preview, exact.selectionKey);
     else routingPreview.value = preview;
   } catch (error) {
     routingError.value = error.message;
@@ -1497,6 +1500,9 @@ onMounted(() => {
         </div>
       </div>
 
+      <button v-if="stageOneManager && stageOneMode === 'select'" type="button" class="ghost-btn"
+        :disabled="busy || dirty || routingBusy || stoTimeFenced"
+        @click="routeAtDesiredTime(false, true)">Возможности и свободное время СТО</button>
       <FormAlert v-if="routingError">{{ routingError }}</FormAlert>
       <p v-if="stageOneBlocked && !stoTimeFenced" role="status">
         Выбор времени СТО недоступен. Назначьте и сохраните СТО или обновите заявку.
@@ -2263,11 +2269,23 @@ onMounted(() => {
     </div>
 
     <dialog v-if="routingPreview && !stoTimeFenced" open class="action-dialog">
-      <h3>{{ exactRoutingOption(routingPreview) ? 'Ремонт займёт несколько дней' : 'Желаемое время недоступно' }}</h3>
+      <h3>{{ routingInspection ? 'Возможности и свободное время СТО' : exactRoutingOption(routingPreview) ? 'Ремонт займёт несколько дней' : 'Желаемое время недоступно' }}</h3>
+      <div v-if="routingPreview.capabilities">
+        <p>Рабочее время: {{ workdayTime(routingPreview.capabilities.dayStart) }}–{{ workdayTime(routingPreview.capabilities.dayEnd) }}</p>
+        <ul>
+          <li v-for="post in routingPreview.capabilities.posts" :key="post.id">
+            {{ post.name }} — {{ post.groups.join(', ') || 'Нет настроенных работ' }}
+          </li>
+        </ul>
+        <p v-if="routingPreview.capabilities.truncated">Список возможностей неполный.</p>
+      </div>
+      <p v-else-if="routingInspection">Перечень возможностей СТО пока недоступен.</p>
       <p v-if="!routingPreview.routes.length">Нет свободных вариантов на ближайший 31 день. Измените желаемую дату визита.</p>
+      <p v-else-if="routingInspection">Доступные варианты по текущему составу работ. Просмотр не создаёт резерв.</p>
       <p v-else>Выберите время. Если работа продолжается на следующий день, пост остаётся за автомобилем и ночью. Заявка будет передана после подтверждения резерва.</p>
       <div v-for="route in routingPreview.routes" :key="route.selectionKey">
-        <button type="button" class="ghost-btn" :disabled="busy || dirty || routingBusy"
+        <p v-if="routingInspection">{{ formatStoTime(route.start, routingPreview.utcOffset) }} — {{ formatStoTime(route.end, routingPreview.utcOffset) }} {{ route.postNames?.join(', ') }}</p>
+        <button v-else type="button" class="ghost-btn" :disabled="busy || dirty || routingBusy"
           @click="submitRoutingOption(routingPreview, route.selectionKey)">
           {{ formatStoTime(route.start, routingPreview.utcOffset) }} — {{ formatStoTime(route.end, routingPreview.utcOffset) }}
         </button>
@@ -2350,3 +2368,4 @@ onMounted(() => {
     />
   </section>
 </template>
+
