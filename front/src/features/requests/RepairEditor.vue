@@ -117,8 +117,8 @@ const showRepairBlock = computed(
   () =>
     !isCustomer.value ||
     (props.request.permissions?.canViewRepairEstimate ??
-      (props.request.stage >= 3 ||
-        props.request.statusPeriods?.some((row) => Number(row.stage) >= 3))),
+      ((props.request.stage >= 3 && props.request.stage !== 11) ||
+        props.request.statusPeriods?.some((row) => Number(row.stage) >= 3 && Number(row.stage) !== 11))),
 );
 function deferSelected(kind) {
   emit('defer-recommendations', {

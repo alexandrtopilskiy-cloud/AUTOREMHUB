@@ -40,6 +40,7 @@ final class RequestRegistryService
         'УК',
         'УК',
         'Архив',
+        'Архив',
     ];
 
     private const OVERDUE_TEXT = 'Превышен плановый срок';
@@ -196,7 +197,7 @@ final class RequestRegistryService
                 }
                 if (str_contains(mb_strtolower(self::OVERDUE_TEXT), $fragment)) {
                     $q->orWhere(function (Builder $overdue): void {
-                        $overdue->where('repair_requests.stage', '>=', RepairStage::RepairInProgress->value)
+                        $overdue->whereBetween('repair_requests.stage', [RepairStage::RepairInProgress->value, RepairStage::Closed->value])
                             ->whereNotNull('repair_requests.planned_completion_at')
                             ->whereRaw('COALESCE(repair_requests.repair_completed_at, NOW()) > repair_requests.planned_completion_at');
                     });
@@ -302,3 +303,4 @@ final class RequestRegistryService
         });
     }
 }
+

@@ -57,7 +57,7 @@ final class RepairRequestListResource extends JsonResource
 
     private function overdueSeconds(): int
     {
-        if ($this->planned_completion_at === null || $this->stage->value < RepairStage::RepairInProgress->value) {
+        if ($this->planned_completion_at === null || $this->stage === RepairStage::NotPerformed || $this->stage->value < RepairStage::RepairInProgress->value) {
             return 0;
         }
 
@@ -68,3 +68,4 @@ final class RepairRequestListResource extends JsonResource
             : 0;
     }
 }
+

@@ -199,8 +199,8 @@ final class ApiPresenter
             // Склад: нехватка ЗЧ у СТО (этапы 4/5) и «ЗЧ от УК» (галочка, Перемещение).
             ...app(\App\Services\StockService::class)->presentRequest($req, $userDto->role),
             'permissions' => array_merge(Workflow::permissions($req, $userDto), [
-                'canViewRepairEstimate' => $userDto->role !== UserRole::Customer || $req->stage->value >= RepairStage::CustomerApproval->value
-                    || $req->periods->contains(fn ($period) => (int) $period->getRawOriginal('stage') >= RepairStage::CustomerApproval->value),
+                'canViewRepairEstimate' => $userDto->role !== UserRole::Customer || ($req->stage->value >= RepairStage::CustomerApproval->value && $req->stage !== RepairStage::NotPerformed)
+                    || $req->periods->contains(fn ($period) => (int) $period->getRawOriginal('stage') >= RepairStage::CustomerApproval->value && $period->stage !== RepairStage::NotPerformed),
             ]),
         ]), $userDto->role);
     }
@@ -296,7 +296,7 @@ final class ApiPresenter
     {
         if (
             $request->planned_completion_at === null
-            || $request->stage->value < RepairStage::RepairInProgress->value
+            || $request->stage === RepairStage::NotPerformed || $request->stage->value < RepairStage::RepairInProgress->value
         ) {
             return 0;
         }
@@ -615,3 +615,4 @@ final class ApiPresenter
             ->all();
     }
 }
+

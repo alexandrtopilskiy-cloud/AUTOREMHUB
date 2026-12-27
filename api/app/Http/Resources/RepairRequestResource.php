@@ -231,8 +231,8 @@ final class RepairRequestResource extends JsonResource
 
             // Permissions
             'permissions' => array_merge($permissions, [
-                'canViewRepairEstimate' => $dto->role !== UserRole::Customer || $this->stage->value >= RepairStage::CustomerApproval->value
-                    || $this->periods->contains(fn ($period) => (int) $period->getRawOriginal('stage') >= RepairStage::CustomerApproval->value),
+                'canViewRepairEstimate' => $dto->role !== UserRole::Customer || ($this->stage->value >= RepairStage::CustomerApproval->value && $this->stage !== RepairStage::NotPerformed)
+                    || $this->periods->contains(fn ($period) => (int) $period->getRawOriginal('stage') >= RepairStage::CustomerApproval->value && $period->stage !== RepairStage::NotPerformed),
             ]),
         ]);
     }
@@ -279,7 +279,7 @@ final class RepairRequestResource extends JsonResource
 
     private function calculateOverdueSeconds(): int
     {
-        if ($this->planned_completion_at === null || $this->stage->value < RepairStage::RepairInProgress->value) {
+        if ($this->planned_completion_at === null || $this->stage === RepairStage::NotPerformed || $this->stage->value < RepairStage::RepairInProgress->value) {
             return 0;
         }
 
@@ -292,3 +292,4 @@ final class RepairRequestResource extends JsonResource
         return (int) $this->planned_completion_at->diffInSeconds($end);
     }
 }
+

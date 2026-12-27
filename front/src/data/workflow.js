@@ -20,6 +20,7 @@ const STATUSES = [
   'Подтверждение оплаты Заказчика', // 8
   'Оплата в СТО',                   // 9
   'Заявка на ремонт закрыта',       // 10
+  'Не выполнена',                  // 11
 ];
 
 /** Владельцы этапов (индекс = номер этапа). */
@@ -34,6 +35,7 @@ const OWNERS = [
   'УК',
   'УК',
   'УК',
+  'Архив',
   'Архив',
 ];
 
@@ -50,6 +52,7 @@ const NEXT_ACTIONS = [
   'Оплата Заказчика получена',
   'Оплата в СТО произведена',
   'Завершено',
+  'Не выполнена',
 ];
 
 /* ─── Классы этапов ─── */
@@ -87,6 +90,8 @@ export const workflow = STATUSES.map((status, index) => ({
  */
 export function statusClass(stage, permissions = {}) {
   if (stage === CLOSED_STAGE) return CLASS_GREEN;
+  if (stage === 11) return 'gray';
   const actionable = permissions.requiresAction ?? ['canAdvance', 'canReturn', 'canStationDecide', 'canCustomerSlotDecide', 'canAcceptVehicle', 'canDiagnose', 'canSignTransferAct', 'canGenerateDocuments', 'canMarkCustomerPayment', 'canMarkStationPayment'].some(key => permissions[key] === true);
   return actionable ? 'red' : 'gray';
 }
+

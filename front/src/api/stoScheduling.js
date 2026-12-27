@@ -65,6 +65,7 @@ export function stoReservationStatus(request, submission) {
 
 export function stoReservationPendingMessage(request) {
     const intent = request?.stoReservationTransition;
+    if (intent?.kind === 'expiry') return 'Срок согласования истёк. Освобождается резерв СТО.';
     if (intent?.kind === 'manager_advance') return 'Ожидается резервирование времени и передача заявки.';
     if (intent?.kind === 'station_reassignment') return 'Ожидается освобождение резерва прежней СТО.';
     if (intent?.action === 'confirm') return 'Ожидается подтверждение записи СТО.';

@@ -389,6 +389,45 @@ final class StoReservationOutboxTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_expired_preliminary_hold_is_closed_only_after_verified_release(): void
+    {
+        $f = $this->fixture();
+        config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true,
+            'sto_integration.reservation_expiry' => true]);
+        $this->enqueue($f);
+        $released = array_replace($f['receipt'], ['revision' => 5, 'state' => 'RELEASED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/release';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($released)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['stage' => 2, 'revision' => 4])->save();
+        $f['repair']->periods()->delete();
+        RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => 2,
+            'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        $this->assertSame(0, $this->outbox()->enqueueExpired());
+        $this->travelTo(CarbonImmutable::parse($f['route']['start'])->addSecond());
+        try {
+            $this->assertSame(1, $this->outbox()->enqueueExpired());
+            $this->assertSame(0, $this->outbox()->enqueueExpired());
+            $this->assertSame(RepairStage::StationApproval, $f['repair']->refresh()->stage);
+            $this->assertSame('HELD', $this->binding($f)->remote_state);
+            $this->assertSame(1, $this->outbox()->deliverDue());
+            $this->assertSame('RELEASED', $this->binding($f)->remote_state);
+            $this->assertSame(RepairStage::NotPerformed, $f['repair']->refresh()->stage);
+            $this->assertTrue($f['repair']->stage->isClosed());
+            $this->assertNotContains($f['repair']->stage->value, RepairStage::reportStageValues());
+            $this->assertFalse($f['repair']->documents()->exists());
+            $this->assertDatabaseHas('request_events', [
+                'repair_request_id' => $f['repair']->id, 'action' => 'sto_reservation_expired',
+                'actor_id' => null, 'comment' => 'Не согласовано до начала работ: СТО',
+            ]);
+            $this->assertSame(0, $this->outbox()->enqueueExpired());
+        } finally {
+            $this->travelBack();
+        }
+    }
+
     public function test_return_to_draft_requires_verified_release(): void
     {
         $f = $this->fixture();

@@ -29,6 +29,7 @@ final class RepairStageTest extends TestCase
             'customer payment' => [RepairStage::CustomerPayment, UserRole::Manager],
             'station payment' => [RepairStage::StationPayment, UserRole::Manager],
             'closed' => [RepairStage::Closed, null],
+            'not performed' => [RepairStage::NotPerformed, null],
         ];
     }
 
@@ -43,7 +44,7 @@ final class RepairStageTest extends TestCase
 
     public function test_stage_values_are_contiguous_and_complete(): void
     {
-        $this->assertSame(range(0, 10), RepairStage::values());
+        $this->assertSame(range(0, 11), RepairStage::values());
         $this->assertCount(count(self::ownerRoleProvider()), RepairStage::cases());
     }
 
@@ -71,5 +72,11 @@ final class RepairStageTest extends TestCase
         $this->assertSame(RepairStage::ManagerRouting, RepairStage::Draft->next());
         $this->assertSame(RepairStage::StationPayment, RepairStage::Closed->previous());
         $this->assertNull(RepairStage::Closed->next());
+        $this->assertNull(RepairStage::NotPerformed->next());
+        $this->assertNull(RepairStage::NotPerformed->previous());
+        $this->assertTrue(RepairStage::NotPerformed->isClosed());
+        $this->assertFalse(RepairStage::NotPerformed->canReturn());
+        $this->assertNotContains(11, RepairStage::reportStageValues());
     }
 }
+
