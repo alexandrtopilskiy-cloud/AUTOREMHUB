@@ -20,7 +20,7 @@ const EDO_RPC_TIMEOUT_MS = 180_000;
 const REQUEST_NUMBER_PATTERN = /^ZR-\d{6,}$/;
 
 /** Максимальный номер этапа (11 — «Заявка закрыта»). */
-const MAX_STAGE = 10;
+const MAX_STAGE = 11;
 
 /** Ключ для сохранения токена только в текущей вкладке браузера. */
 const TOKEN_STORAGE_KEY = "api_token";
@@ -1613,3 +1613,4 @@ export const marketplaceApi = {
         return http.request("/edo/sbis/refresh", { method: "POST" });
     },
 };
+
