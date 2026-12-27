@@ -850,9 +850,16 @@ final class StoReservationOutbox
     private function claim(): ?object
     {
         return DB::transaction(function (): ?object {
+            // One reservation command in flight per journal. The transaction
+            // lock protects the claim even when two scheduler processes run.
+            DB::select('SELECT pg_advisory_xact_lock(681204, 12)');
+            if (DB::table(self::COMMANDS)->where('status', 'pending')->where('lease_until', '>', now())->exists()) {
+                return null;
+            }
             $row = DB::table(self::COMMANDS)->where('status', 'pending')->where('next_attempt_at', '<=', now())
                 ->where(fn ($query) => $query->whereNull('lease_until')->orWhere('lease_until', '<=', now()))
-                ->orderBy('next_attempt_at')->orderBy('command_id')->lock('for update skip locked')->first();
+                ->orderByRaw("CASE WHEN action IN ('release', 'confirm') THEN 0 ELSE 1 END")
+                ->orderBy('repair_request_id')->orderBy('next_attempt_at')->orderBy('command_id')->lockForUpdate()->first();
             if (!$row) {
                 return null;
             }
@@ -1480,3 +1487,4 @@ final class StoReservationOutbox
         return $count;
     }
 }
+

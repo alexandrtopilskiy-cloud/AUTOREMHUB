@@ -182,6 +182,27 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(3, $f['repair']->revision);
     }
 
+    public function test_ready_holds_prioritize_lower_request_number_over_enqueue_order(): void
+    {
+        $lower = $this->fixture();
+        $higher = $this->fixture();
+        $highCommand = $this->enqueue($higher);
+        $lowCommand = $this->enqueue($lower);
+        $this->assertLessThan($higher['repair']->id, $lower['repair']->id);
+        DB::table('sto_reservation_outbox')->where('command_id', $highCommand)
+            ->update(['next_attempt_at' => now()->subMinute()]);
+        $sent = [];
+        Http::fake([self::BASE => function (ClientRequest $request) use ($lower, $higher, &$sent) {
+            $sent[] = $request->data()['requestId'];
+            return Http::response($request->data()['requestId'] === $lower['repair']->uuid
+                ? $lower['receipt'] : $higher['receipt']);
+        }]);
+        $this->assertSame(2, $this->outbox()->deliverDue());
+        $this->assertSame([$lower['repair']->uuid, $higher['repair']->uuid], $sent);
+        $this->assertSame('delivered', $this->row($lowCommand)->status);
+        $this->assertSame('delivered', $this->row($highCommand)->status);
+    }
+
     public function test_ambiguous_transport_retries_same_command_when_status_not_found(): void
     {
         $f = $this->fixture();
@@ -1761,3 +1782,4 @@ final class StoReservationOutboxTest extends TestCase
     }
 
 }
+
