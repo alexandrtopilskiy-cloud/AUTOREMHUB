@@ -1717,7 +1717,12 @@ export default {
                 if (method === 'stoTimeRebook') {
                     if (this.active?.lockDenied) throw new Error('Заявка открыта без права изменения.');
                     const receipt = await this.store.submitStoTime(key, ...args);
-                    if (receipt) this.notify('Запрос времени принят. Проверяется состояние резерва СТО.');
+                    if (receipt) {
+                        const observed = this.store.get(key);
+                        this.notify(this.store.stoTimeFenced(key)
+                            ? 'Запрос времени принят. Проверяется состояние резерва СТО.'
+                            : `${observed?.number || 'Заявка'}: ${observed?.statusLabel || 'состояние обновлено'}`);
+                    }
                     return receipt;
                 }
                 if (method === 'refreshStoTime') return await this.store.refreshStoTime(key);
