@@ -182,6 +182,27 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame(3, $f['repair']->revision);
     }
 
+    public function test_ready_holds_prioritize_lower_request_number_over_enqueue_order(): void
+    {
+        $lower = $this->fixture();
+        $higher = $this->fixture();
+        $highCommand = $this->enqueue($higher);
+        $lowCommand = $this->enqueue($lower);
+        $this->assertLessThan($higher['repair']->id, $lower['repair']->id);
+        DB::table('sto_reservation_outbox')->where('command_id', $highCommand)
+            ->update(['next_attempt_at' => now()->subMinute()]);
+        $sent = [];
+        Http::fake([self::BASE => function (ClientRequest $request) use ($lower, $higher, &$sent) {
+            $sent[] = $request->data()['requestId'];
+            return Http::response($request->data()['requestId'] === $lower['repair']->uuid
+                ? $lower['receipt'] : $higher['receipt']);
+        }]);
+        $this->assertSame(2, $this->outbox()->deliverDue());
+        $this->assertSame([$lower['repair']->uuid, $higher['repair']->uuid], $sent);
+        $this->assertSame('delivered', $this->row($lowCommand)->status);
+        $this->assertSame('delivered', $this->row($highCommand)->status);
+    }
+
     public function test_ambiguous_transport_retries_same_command_when_status_not_found(): void
     {
         $f = $this->fixture();
@@ -366,6 +387,45 @@ final class StoReservationOutboxTest extends TestCase
         $this->assertSame('HELD', $this->binding($f)->remote_state);
         $this->assertSame(3, (int) $this->binding($f)->remote_revision);
         Http::assertSentCount(1);
+    }
+
+    public function test_expired_preliminary_hold_is_closed_only_after_verified_release(): void
+    {
+        $f = $this->fixture();
+        config(['sto_integration.reservation_flow' => true, 'sto_integration.reservation_worker' => true,
+            'sto_integration.reservation_expiry' => true]);
+        $this->enqueue($f);
+        $released = array_replace($f['receipt'], ['revision' => 5, 'state' => 'RELEASED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/release';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($released)]);
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $f['repair']->forceFill(['stage' => 2, 'revision' => 4])->save();
+        $f['repair']->periods()->delete();
+        RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => 2,
+            'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        $this->assertSame(0, $this->outbox()->enqueueExpired());
+        $this->travelTo(CarbonImmutable::parse($f['route']['start'])->addSecond());
+        try {
+            $this->assertSame(1, $this->outbox()->enqueueExpired());
+            $this->assertSame(0, $this->outbox()->enqueueExpired());
+            $this->assertSame(RepairStage::StationApproval, $f['repair']->refresh()->stage);
+            $this->assertSame('HELD', $this->binding($f)->remote_state);
+            $this->assertSame(1, $this->outbox()->deliverDue());
+            $this->assertSame('RELEASED', $this->binding($f)->remote_state);
+            $this->assertSame(RepairStage::NotPerformed, $f['repair']->refresh()->stage);
+            $this->assertTrue($f['repair']->stage->isClosed());
+            $this->assertNotContains($f['repair']->stage->value, RepairStage::reportStageValues());
+            $this->assertFalse($f['repair']->documents()->exists());
+            $this->assertDatabaseHas('request_events', [
+                'repair_request_id' => $f['repair']->id, 'action' => 'sto_reservation_expired',
+                'actor_id' => null, 'comment' => 'Не согласовано до начала работ: СТО',
+            ]);
+            $this->assertSame(0, $this->outbox()->enqueueExpired());
+        } finally {
+            $this->travelBack();
+        }
     }
 
     public function test_return_to_draft_requires_verified_release(): void
@@ -922,17 +982,55 @@ final class StoReservationOutboxTest extends TestCase
         $f = $this->terminalFixture('confirm');
         $url = '/api/requests/'.$f['repair']->uuid;
         $this->actingAs($f['customer']);
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonPath('counts.action', 1);
         $this->postJson($url.'/customer-slot-decision', [
             'revision' => 3, 'decision' => ApprovalDecision::Accepted->value, 'comment' => 'Время согласовано',
         ])->assertStatus(202)
             ->assertJsonPath('request.stage', 3)
             ->assertJsonPath('request.revision', 4)
             ->assertJsonPath('request.stoReservationTransition.status', 'pending')
-            ->assertJsonPath('request.stoReservationTransition.targetStage', 4);
+            ->assertJsonPath('request.stoReservationTransition.targetStage', 4)
+            ->assertJsonPath('request.customerConfirmationAccepted', true)
+            ->assertJsonPath('request.permissions.requiresAction', false)
+            ->assertJsonPath('request.permissions.canCustomerSlotDecide', false)
+            ->assertJsonPath('request.statusLabel', 'Время визита согласовано');
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonPath('counts.action', 0)->assertJsonCount(0, 'requests');
+        $this->getJson('/api/requests?scope=all&status='.urlencode('Время визита согласовано'))
+            ->assertOk()->assertJsonCount(1, 'requests')->assertJsonPath('requests.0.permissions.requiresAction', false);
         $this->getJson($url)->assertOk()->assertJsonPath('request.stoReservationTransition.status', 'pending');
         $this->assertSame(1, $this->outbox()->deliverDue());
         $this->getJson($url)->assertOk()->assertJsonPath('request.stage', 4)
-            ->assertJsonPath('request.revision', 5)->assertJsonPath('request.stoReservationTransition', null);
+            ->assertJsonPath('request.revision', 5)->assertJsonPath('request.stoReservationTransition', null)
+            ->assertJsonPath('request.customerConfirmationAccepted', false);
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonCount(0, 'requests');
+        $this->expectConflict('STO_RESERVATION_RECONCILIATION_REQUIRED', fn () =>
+            $this->outbox()->assertTransitionReady($f['repair']->refresh(), RepairStage::CustomerApproval));
+    }
+
+    public function test_customer_confirmation_review_is_manager_action_not_customer_action(): void
+    {
+        $f = $this->terminalFixture('confirm', localFailure: true);
+        $this->requestTerminalDecision($f, 'confirm');
+        $this->assertSame(1, $this->outbox()->deliverDue());
+        $this->assertSame('needs_review', $this->terminalRow($f)->status);
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+
+        $url = '/api/requests/'.$f['repair']->uuid;
+        $this->actingAs($f['customer']);
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('request.customerConfirmationAccepted', true)
+            ->assertJsonPath('request.permissions.requiresAction', false);
+        $this->getJson('/api/requests?scope=action')->assertOk()->assertJsonPath('counts.action', 0);
+
+        $this->actingAs($f['manager']);
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('request.stoReservationTransition.status', 'needs_review')
+            ->assertJsonPath('request.permissions.requiresAction', true);
+        $this->getJson('/api/requests?scope=action')->assertOk()
+            ->assertJsonPath('counts.action', 1)
+            ->assertJsonPath('requests.0.id', $f['repair']->uuid)
+            ->assertJsonPath('requests.0.statusLabel', 'Требуется сверка записи СТО')
+            ->assertJsonPath('requests.0.permissions.requiresAction', true);
     }
 
     private function patchStation(array $f, string $stationId, array $extra = []): RepairRequest
@@ -1685,4 +1783,42 @@ final class StoReservationOutboxTest extends TestCase
     }
 
 
+
+    public function test_production_readiness_blocks_completion_and_rechecks_snapshot_under_lock(): void
+    {
+        $f = $this->fixture();
+        $this->enqueue($f);
+        $confirmed = array_replace($f['receipt'], ['revision' => 4, 'state' => 'CONFIRMED']);
+        $path = self::BASE.'/'.$f['receipt']['reservationId'].'/confirm';
+        Http::fake([self::BASE => Http::response($f['receipt']), $path => Http::response($confirmed)]);
+        $this->outbox()->deliverDue();
+        $f['repair']->forceFill(['revision' => 4, 'stage' => 3])->save();
+        $this->outbox()->enqueue($f['tenant']->id, $f['repair']->uuid, 4, 'confirm');
+        $this->outbox()->deliverDue();
+        config(['sto_integration.production_flow' => true]);
+        $r = $f['repair']->refresh();
+        $r->forceFill(['stage' => 5, 'revision' => 5])->save();
+        $production = app(\App\Services\StoProductionOutbox::class);
+        $production->enqueue($r, RepairStage::WaitingVehicle);
+        $row = DB::table('sto_production_outbox')->where('repair_request_id', $r->id)->first();
+        $this->expectConflict('STO_PRODUCTION_PENDING', fn () => $production->prepareReadiness($r));
+        DB::table('sto_production_outbox')->where('id', $row->id)->update(['status' => 'delivered']);
+        $payload = json_decode($row->payload, true);
+        $receipt = ['version' => 1, 'ready' => true, 'reservationId' => $confirmed['reservationId'],
+            'connectionId' => $payload['connectionId'], 'requestId' => $payload['requestId'],
+            'commandId' => $payload['commandId'], 'revision' => $payload['revision'], 'stage' => $payload['stage']];
+        $readinessPath = self::BASE.'/'.$confirmed['reservationId'].'/production/readiness';
+        Http::fake([$readinessPath => Http::sequence()->push(['error' => 'manager_required'], 409)->push($receipt)]);
+        $this->expectConflict('STO_PRODUCTION_NOT_READY', fn () => $production->prepareReadiness($r));
+        $proof = $production->prepareReadiness($r);
+        $r->stage = RepairStage::Ready;
+        $this->expectConflict('STO_PRODUCTION_NOT_READY', fn () => $production->assertTransition($r, RepairStage::RepairInProgress));
+        $production->assertTransition($r, RepairStage::RepairInProgress, $proof);
+        $r->data = array_replace($r->data, ['mileage' => '123456789']);
+        $this->expectConflict('STO_PRODUCTION_NOT_READY', fn () => $production->assertTransition($r, RepairStage::RepairInProgress, $proof));
+        $this->assertSame(5, $r->refresh()->stage->value);
+        $this->assertSame(1, DB::table('sto_production_outbox')->where('repair_request_id', $r->id)->count());
+    }
+
 }
+

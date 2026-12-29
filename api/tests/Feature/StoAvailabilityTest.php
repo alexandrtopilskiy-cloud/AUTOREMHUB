@@ -221,6 +221,116 @@ final class StoAvailabilityTest extends TestCase
         Http::assertSentCount(3);
     }
 
+    public function test_station_added_works_replace_held_route_before_customer_acceptance(): void
+    {
+        $this->enableReservationFlow();
+        $f = $this->fixture();
+        $f['stationUser']->forceFill(['access_rights' => ['requests.view', 'requests.station']])->save();
+        $f['customer']->forceFill(['access_rights' => ['requests.view']])->save();
+        $vehicle = \App\Models\Vehicle::factory()->create([
+            'tenant_id' => $f['tenant']->id, 'organization_id' => $f['repair']->customer_organization_id,
+            'make' => 'Toyota', 'model' => 'Camry', 'vin' => 'XW7BF4FK20S000098', 'plate_normalized' => 'У114СТ198',
+        ]);
+        $reason = \App\Models\ServiceReason::query()->create([
+            'tenant_id' => $f['tenant']->id, 'name' => 'Test reason', 'code' => 'test-reason', 'active' => true,
+        ]);
+        $start = CarbonImmutable::parse($f['payload']['from']);
+        $slot = $start->setTimezone((string) config('sto.service_timezone'))->format('Y-m-d\TH:i');
+        $f['repair']->forceFill([
+            'vehicle_id' => $vehicle->id, 'reason_id' => $reason->id,
+            'contact_snapshot' => ['fullName' => 'Contact', 'phone' => '+70000000000'],
+            'data' => ['mileage' => '1000', 'slot' => $slot, 'stationSlot' => ''],
+        ])->save();
+        $f['line']->update(['norm_hours' => '2', 'quantity' => '1', 'hourly_rate' => '100', 'line_amount' => '200']);
+        \App\Models\RequestStatusPeriod::query()->create([
+            'repair_request_id' => $f['repair']->id, 'stage' => 1, 'entered_at' => now(), 'actor_id' => $f['manager']->id,
+        ]);
+        $lastRoute = null;
+        Http::fake(function (ClientRequest $request) use ($f, $start, &$lastRoute) {
+            $body = $request->data();
+            if ($request->url() === self::PEER) {
+                $operations = $body['operations'];
+                $revised = count($operations) === 4;
+                $this->assertSame($revised, $body['replacePlan'] ?? false);
+                if ($revised) {
+                    $this->assertSame('hold-review', $body['replacement']['reservationId']);
+                }
+                $segments = [];
+                foreach ($operations as $i => $op) {
+                    $this->assertSame(120, $op['durationMinutes']);
+                    $segments[] = [
+                        'operationId' => $op['operationId'], 'workplaceId' => $revised ? 'post-2' : 'post-1',
+                        'start' => $start->addHours($i * 2)->format('Y-m-d\TH:i:s.v\Z'),
+                        'end' => $start->addHours(($i + 1) * 2)->format('Y-m-d\TH:i:s.v\Z'),
+                        'durationMinutes' => 120, 'reservedMinutes' => 120,
+                    ];
+                }
+                return Http::response([
+                    'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                    'generatedAt' => now()->utc()->format('Y-m-d\TH:i:s.v\Z'), 'utcOffset' => 180, 'advisory' => true,
+                    'routes' => [['start' => $segments[0]['start'], 'end' => $segments[count($segments) - 1]['end'], 'segments' => $segments]],
+                ]);
+            }
+            $confirmed = str_ends_with($request->url(), '/confirm');
+            if (!$confirmed) {
+                $lastRoute = $body['route'];
+                if (str_ends_with($request->url(), '/rebook')) {
+                    $this->assertTrue($body['availability']['replacePlan']);
+                    $this->assertCount(4, $body['details']['works']);
+                }
+            }
+            return Http::response([
+                'version' => 1, 'connectionId' => $f['connection']->connection_id,
+                'requestId' => $f['repair']->uuid, 'reservationId' => 'hold-review',
+                'revision' => $body['revision'], 'state' => $confirmed ? 'CONFIRMED' : 'HELD', 'route' => $lastRoute,
+            ]);
+        });
+        Sanctum::actingAs($f['manager']);
+        $input = $f['payload'] + ['routing' => true];
+        unset($input['operations']);
+        $key = $this->postJson($this->path($f), $input)->assertOk()->json('routes.0.selectionKey');
+        $this->postJson($this->reservationPath($f), $input + ['selectionKey' => $key])->assertStatus(202);
+        $outbox = app(StoReservationOutbox::class);
+        $this->assertSame(1, $outbox->deliverDue());
+        $this->assertSame(2, $f['repair']->refresh()->stage->value);
+
+        // Three additional work lines, not a change to the original norm.
+        for ($i = 0; $i < 3; $i++) {
+            RequestWork::query()->create([
+                'repair_request_id' => $f['repair']->id, 'name' => 'Additional work '.($i + 1),
+                'work_type_id' => $f['type']->id, 'quantity' => '1', 'norm_hours' => '2',
+                'hourly_rate' => '100', 'line_amount' => '200',
+            ]);
+        }
+        $f['repair']->increment('estimate_version');
+        $service = app(RepairRequestService::class);
+        $review = $service->stationDecision($f['stationUser'], new \App\DTO\StationDecisionDto(
+            $f['repair']->uuid, $f['repair']->refresh()->revision, \App\Enums\ApprovalDecision::Confirmed, 'Additional works',
+        ));
+        $this->assertSame(1, $review->stage->value);
+        $this->assertSame('post-1', $outbox->statusSnapshot($review)['route']['segments'][0]['workplaceId']);
+        $input['revision'] = $review->revision;
+        $preview = $this->postJson($this->path($f), $input)->assertOk()
+            ->assertJsonPath('routes.0.segments.0.workplaceId', 'post-2')
+            ->assertJsonCount(4, 'routes.0.segments');
+        $this->postJson($this->reservationPath($f), $input + ['selectionKey' => $preview->json('routes.0.selectionKey')])
+            ->assertStatus(202);
+        $this->assertSame(1, $f['repair']->refresh()->stage->value);
+        $this->assertSame(1, $outbox->deliverDue());
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+        $this->assertSame($slot, $f['repair']->data['stationSlot']);
+        $this->assertSame('HELD', $outbox->statusSnapshot($f['repair'])['remoteState']);
+        $this->assertCount(4, $outbox->statusSnapshot($f['repair'])['route']['segments']);
+
+        $service->customerSlotDecision($f['customer'], new \App\DTO\CustomerSlotDecisionDto(
+            $f['repair']->uuid, $f['repair']->revision, \App\Enums\ApprovalDecision::Accepted, 'Approved',
+        ));
+        $this->assertSame(3, $f['repair']->refresh()->stage->value);
+        $this->assertSame(1, $outbox->deliverDue());
+        $this->assertSame(4, $f['repair']->refresh()->stage->value);
+        $this->assertSame('CONFIRMED', $outbox->statusSnapshot($f['repair'])['remoteState']);
+    }
+
     public function test_unconnected_station_is_distinct_from_failed_connection(): void
     {
         $f = $this->fixture(false);

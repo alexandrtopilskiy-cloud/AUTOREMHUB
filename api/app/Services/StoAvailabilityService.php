@@ -92,17 +92,17 @@ final class StoAvailabilityService
         $from = $preferred->greaterThan($startOfDay) ? $preferred : $startOfDay;
         $input['preferredStart'] = $preferred->format('Y-m-d\TH:i:s\Z');
         $input['from'] = $from->format('Y-m-d\TH:i:s\Z');
-        $input['to'] = $from->addDays(7)->format('Y-m-d\TH:i:s\Z');
+        $input['to'] = $from->addDays(31)->format('Y-m-d\TH:i:s\Z');
         return $input;
     }
 
     private static function durationMinutes($line): int
     {
         // Fixed-scale decimal:3. Ceil fractional minutes, no float drift
-        // in the final multiplication. The contract limits a line to 1440 min.
+        // in the final multiplication. The contract limits a line to 44640 min.
         $norm = (int) round((float) $line->norm_hours * 1000);
         $quantity = (int) round((float) $line->quantity * 1000);
-        if ($norm <= 0 || $quantity <= 0 || $norm * (float) $quantity > 24000000) {
+        if ($norm <= 0 || $quantity <= 0 || $norm * (float) $quantity > 744000000) {
             throw new ApiException(422, 'STO_WORK_NORM_REQUIRED', 'Проверьте положительную норму времени и кратность работы.',
                 ['operationId' => $line->uuid]);
         }
@@ -116,7 +116,7 @@ final class StoAvailabilityService
             array_map(static fn (array $segment): array => [
                 $segment['operationId'], $segment['workplaceId'], $segment['start'], $segment['end'],
                 $segment['durationMinutes'], $segment['reservedMinutes'],
-            ], $route['segments']),
+            ] + (isset($segment['workIntervals']) ? [6 => $segment['workIntervals']] : []), $route['segments']),
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -148,7 +148,7 @@ final class StoAvailabilityService
             throw new ApiException(503, 'STO_AVAILABILITY_UNAVAILABLE', 'Не удалось получить доступность подключённой СТО.');
         }
         $result = StoAvailabilityContract::decode($response, $before['payload']);
-        if ($before['replacement'] !== null) {
+        if ($before['replacement'] !== null && !($before['payload']['replacePlan'] ?? false)) {
             $prior = $before['replacement']['route'];
             $order = array_column($prior['segments'], 'operationId');
             foreach ($result['routes'] as $candidate) {
@@ -254,9 +254,11 @@ final class StoAvailabilityService
         if ($lines->isEmpty() || $lines->count() > 50) {
             throw new ApiException(422, 'STO_PLANNING_LIMIT', 'Для планирования сохраните от 1 до 50 работ.');
         }
-        // Initial operation lengths are derived from saved norms; existing holds retain their plan.
+        // Ordinary time corrections retain the stored operation plan. The
+        // manager routing action rebuilds it from the saved revised estimate.
+        $replan = $replacement !== null && ($input['routing'] ?? false);
         $submitted = $input['operations'] ?? null;
-        if ($submitted === null && $replacement !== null) {
+        if ($submitted === null && $replacement !== null && !$replan) {
             $submitted = array_map(
                 static fn (array $op): array => array_intersect_key($op, array_flip(['operationId', 'durationMinutes', 'dependsOn'])),
                 $replacement['operations'],
@@ -287,10 +289,10 @@ final class StoAvailabilityService
             }
             $codesByLine[$line->uuid] = $type->code;
         }
-        // The saved plan remains authoritative for a replacement. For a first
-        // hold, configured precedence is always server-derived.
-        $automatic = $replacement === null ? StoTechnologyRules::dependencies($tenantId, $codesByLine) : null;
-        if ($replacement === null && $automatic === null) {
+        // Ordinary rebooks keep saved dependencies. New or revised work
+        // plans derive them from the current configured technology rules.
+        $automatic = ($replacement === null || $replan) ? StoTechnologyRules::dependencies($tenantId, $codesByLine) : null;
+        if (($replacement === null || $replan) && $automatic === null) {
             $automatic = [];
             $previous = null;
             foreach ($lines as $line) {
@@ -302,7 +304,7 @@ final class StoAvailabilityService
         foreach ($lines as $line) {
             $estimate = $byId[$line->uuid] ?? null;
             if ($estimate === null || !is_int($estimate['durationMinutes'])
-                || $estimate['durationMinutes'] < 1 || $estimate['durationMinutes'] > 1440) {
+                || $estimate['durationMinutes'] < 1 || $estimate['durationMinutes'] > 44640) {
                 throw new ApiException(422, 'STO_WORK_LINES_REQUIRED', 'Укажите длительность каждой сохранённой работы.');
             }
             if (($replacement === null || ($input['routing'] ?? false)) && $estimate['durationMinutes'] !== self::durationMinutes($line)) {
@@ -342,7 +344,9 @@ final class StoAvailabilityService
             }
         }
 
-        if ($replacement !== null && $operations !== $replacement['operations']) {
+        $changedPlan = $replacement !== null && ($operations !== $replacement['operations']
+            || ($replan && !$replacement['matchesWork']));
+        if ($changedPlan && !$replan) {
             throw new ApiException(409, 'STO_RESERVATION_OPERATION_SET_CHANGED', 'Состав работ резерва изменился. Перенос времени невозможен.');
         }
         return [
@@ -356,7 +360,7 @@ final class StoAvailabilityService
                 'connectionId' => $connection->connection_id,
                 'from' => $input['from'], 'to' => $input['to'], 'limit' => (int) ($input['limit'] ?? 10),
                 'operations' => $operations,
-            ],
+            ] + ($changedPlan ? ['replacePlan' => true] : []),
         ];
     }
 }

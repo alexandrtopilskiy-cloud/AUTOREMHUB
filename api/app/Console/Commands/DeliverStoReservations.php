@@ -14,7 +14,9 @@ final class DeliverStoReservations extends Command
 
     public function handle(StoReservationOutbox $outbox): int
     {
+        $outbox->enqueueExpired();
         $outbox->deliverDue();
         return self::SUCCESS;
     }
 }
+

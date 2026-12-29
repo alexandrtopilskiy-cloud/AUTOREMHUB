@@ -109,4 +109,6 @@ test("reservation completion requires the authoritative target stage and newer r
     assert.equal(stoReservationCompletionMessage({...before, intent:null}, after), "");
     assert.match(stoReservationCompletionMessage({...before, stage:1, intent:{...before.intent,kind:"manager_advance",targetStage:2}},
         {...after,stage:2}), /Время зарезервировано/);
+    assert.match(stoReservationCompletionMessage({...before, intent:{...before.intent,kind:"expiry",action:"release",targetStage:11}},
+        {...after,stage:11,statusLabel:"Не выполнена"}), /Срок согласования истёк/);
 });

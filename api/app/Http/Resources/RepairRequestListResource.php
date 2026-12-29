@@ -8,6 +8,7 @@ use App\DTO\UserDto;
 use App\Enums\RepairStage;
 use App\Enums\UserRole;
 use App\Services\Workflow;
+use App\Services\StoCustomerConfirmation;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -22,7 +23,8 @@ final class RepairRequestListResource extends JsonResource
         $dto = UserDto::fromUserModel($request->user());
         $vehicle = $this->vehicleRecord;
         $station = $this->stationRecord;
-        $permissions = Workflow::permissions($this->resource, $dto);
+        $confirmation = $this->customer_confirmation_status;
+        $permissions = StoCustomerConfirmation::permissions(Workflow::permissions($this->resource, $dto), $dto->role, $confirmation);
 
         return [
             'id'            => $this->uuid,
@@ -34,8 +36,8 @@ final class RepairRequestListResource extends JsonResource
             'stage'         => $this->stage->value,
             'createdAt'     => $this->created_at->toISOString(),
             'updatedAt'     => $this->updated_at->toISOString(),
-            'statusLabel'   => Workflow::statusLabel($this->resource),
-            'ownerLabel'    => Workflow::ownerLabel($this->resource),
+            'statusLabel'   => $confirmation === null ? Workflow::statusLabel($this->resource) : StoCustomerConfirmation::label($dto->role, $confirmation),
+            'ownerLabel'    => $confirmation === null ? Workflow::ownerLabel($this->resource) : 'УК',
             'vehicleId'     => $vehicle?->uuid ?? '',
             'vehicle'       => $vehicle?->name ?? '',
             'plate'         => $vehicle?->plate ?? '',
@@ -55,7 +57,7 @@ final class RepairRequestListResource extends JsonResource
 
     private function overdueSeconds(): int
     {
-        if ($this->planned_completion_at === null || $this->stage->value < RepairStage::RepairInProgress->value) {
+        if ($this->planned_completion_at === null || $this->stage === RepairStage::NotPerformed || $this->stage->value < RepairStage::RepairInProgress->value) {
             return 0;
         }
 
@@ -66,3 +68,4 @@ final class RepairRequestListResource extends JsonResource
             : 0;
     }
 }
+

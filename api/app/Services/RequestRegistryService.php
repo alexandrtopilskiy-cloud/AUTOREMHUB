@@ -40,6 +40,7 @@ final class RequestRegistryService
         'УК',
         'УК',
         'Архив',
+        'Архив',
     ];
 
     private const OVERDUE_TEXT = 'Превышен плановый срок';
@@ -59,7 +60,8 @@ final class RequestRegistryService
     {
         $query = RepairRequest::forUser($dto)
             ->select('repair_requests.*')
-            ->selectRaw(self::TOTAL_SQL . ' AS registry_total');
+            ->selectRaw(self::TOTAL_SQL . ' AS registry_total')
+            ->selectSub(StoCustomerConfirmation::query()->select('status')->orderByDesc('revision')->limit(1), 'customer_confirmation_status');
 
         if ($scope === 'action') {
             $this->requiresAction($query, $dto);
@@ -117,14 +119,21 @@ final class RequestRegistryService
 
         $query->where(function (Builder $q) use ($owned, $reviewStatuses, $reviewerStatus, $inWork, $role): void {
             if ($owned !== []) {
-                $q->orWhere(function (Builder $own) use ($owned, $reviewStatuses, $inWork): void {
+                $q->orWhere(function (Builder $own) use ($owned, $reviewStatuses, $inWork, $role): void {
                     $own->whereIn('repair_requests.stage', $owned)
                         ->whereRaw(
                             'NOT (repair_requests.stage = ? AND COALESCE(repair_requests.work_change::json->>\'status\', \'\') IN ('
                                 . implode(', ', array_fill(0, count($reviewStatuses), '?')) . '))',
                             [$inWork, ...$reviewStatuses],
                         );
+                    if ($role === UserRole::Customer) {
+                        $own->whereNotExists(StoCustomerConfirmation::query()->selectRaw('1'));
+                    }
                 });
+            }
+
+            if ($role === UserRole::Manager) {
+                $q->orWhereExists(StoCustomerConfirmation::query()->selectRaw('1')->where('status', 'needs_review'));
             }
 
             // Черновик принадлежит создателю (Workflow: владелец = роль создателя).
@@ -180,15 +189,15 @@ final class RequestRegistryService
 
         $status = $this->fragments($filters['status'] ?? null);
         foreach ($status as $fragment) {
-            $query->where(function (Builder $q) use ($fragment): void {
-                foreach ($this->statusCategories() as [$text, $condition]) {
+            $query->where(function (Builder $q) use ($fragment, $dto): void {
+                foreach ($this->statusCategories($dto->role) as [$text, $condition]) {
                     if (str_contains(mb_strtolower($text), $fragment)) {
                         $q->orWhere($condition);
                     }
                 }
                 if (str_contains(mb_strtolower(self::OVERDUE_TEXT), $fragment)) {
                     $q->orWhere(function (Builder $overdue): void {
-                        $overdue->where('repair_requests.stage', '>=', RepairStage::RepairInProgress->value)
+                        $overdue->whereBetween('repair_requests.stage', [RepairStage::RepairInProgress->value, RepairStage::Closed->value])
                             ->whereNotNull('repair_requests.planned_completion_at')
                             ->whereRaw('COALESCE(repair_requests.repair_completed_at, NOW()) > repair_requests.planned_completion_at');
                     });
@@ -210,7 +219,7 @@ final class RequestRegistryService
      *
      * @return list<array{0: string, 1: \Closure}>
      */
-    private function statusCategories(): array
+    private function statusCategories(UserRole $role): array
     {
         $categories = [];
         $owner = static fn (RepairStage $stage): string => self::STAGE_OWNERS[$stage->value] ?? '';
@@ -229,6 +238,18 @@ final class RequestRegistryService
                     ->where('repair_requests.stage', $stage->value)
                     ->where(fn (Builder $c) => $c->whereNull('repair_requests.review_context')
                         ->orWhereNotIn('repair_requests.review_context', ['station_changes', 'station_declined']))];
+                continue;
+            }
+
+            if ($stage === RepairStage::CustomerApproval) {
+                $categories[] = [$stage->label() . ' ' . $owner($stage), static fn (Builder $q) => $q
+                    ->where('repair_requests.stage', $stage->value)
+                    ->whereNotExists(StoCustomerConfirmation::query()->selectRaw('1'))];
+                foreach (['pending', 'needs_review'] as $status) {
+                    $categories[] = [StoCustomerConfirmation::label($role, $status) . ' УК', static fn (Builder $q) => $q
+                        ->whereExists(StoCustomerConfirmation::query()->selectRaw('1')
+                            ->where('status', $status === 'needs_review' ? '=' : '<>', 'needs_review'))];
+                }
                 continue;
             }
 
@@ -282,3 +303,4 @@ final class RequestRegistryService
         });
     }
 }
+

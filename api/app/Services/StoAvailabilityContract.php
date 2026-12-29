@@ -26,6 +26,44 @@ final class StoAvailabilityContract
         return $date !== false && $date->format('Y-m-d\TH:i:s.v\Z') === $normalized ? (int) $date->format('Uv') : null;
     }
 
+    /** Validate working duration separately from continuous post occupancy. */
+    public static function validSegmentTiming(array $segment, ?int $utcOffset = null): bool
+    {
+        $start = self::utcMillis($segment['start'] ?? null);
+        $end = self::utcMillis($segment['end'] ?? null);
+        $minutes = $segment['reservedMinutes'] ?? null;
+        if ($start === null || $end === null || $end <= $start
+            || $end - $start > 31 * 86400000 || !is_int($minutes)
+            || $minutes < 15 || $minutes > 44640 || $minutes % 15 !== 0) {
+            return false;
+        }
+        if (!array_key_exists('workIntervals', $segment)) {
+            return $end - $start === $minutes * 60000;
+        }
+        $intervals = $segment['workIntervals'];
+        if (!is_array($intervals) || !array_is_list($intervals) || count($intervals) < 2 || count($intervals) > 32) {
+            return false;
+        }
+        $sum = 0;
+        $previous = null;
+        foreach ($intervals as $interval) {
+            if (!is_array($interval) || count($interval) !== 2) {
+                return false;
+            }
+            $from = self::utcMillis($interval['start'] ?? null);
+            $to = self::utcMillis($interval['end'] ?? null);
+            if ($from === null || $to === null || $to <= $from || $to > $end
+                || ($previous === null ? $from !== $start : $from <= $previous)
+                || ($to - $from) % 900000 !== 0
+                || ($utcOffset !== null && ($from + $utcOffset * 60000) % 900000 !== 0)) {
+                return false;
+            }
+            $sum += $to - $from;
+            $previous = $to;
+        }
+        return $previous === $end && $sum === $minutes * 60000;
+    }
+
     public static function validateHorizon(string $from, string $to): void
     {
         $start = self::utcMillis($from);
@@ -143,20 +181,46 @@ final class StoAvailabilityContract
                     && ($start + $data['utcOffset'] * 60000) % 900000 === 0
                     && ($segment['durationMinutes'] ?? null) === $operation['durationMinutes']
                     && ($segment['reservedMinutes'] ?? null) === $reserved
-                    && $stop - $start === $reserved * 60000);
+                    && self::validSegmentTiming($segment, $data['utcOffset']));
                 $seen[$segment['operationId']] = true;
                 $end = $stop;
                 $segments[] = array_intersect_key($segment, array_flip([
-                    'operationId', 'workplaceId', 'start', 'end', 'durationMinutes', 'reservedMinutes',
+                    'operationId', 'workplaceId', 'start', 'end', 'durationMinutes', 'reservedMinutes', 'workIntervals',
                 ]));
             }
             self::check($end === $routeEnd);
             $routes[] = ['start' => $route['start'], 'end' => $route['end'], 'segments' => $segments];
         }
 
+        $capabilities = [];
+        if (isset($data['capabilities'])) {
+            $catalog = $data['capabilities'];
+            self::check(is_array($catalog) && is_int($catalog['dayStart'] ?? null)
+                && is_int($catalog['dayEnd'] ?? null) && $catalog['dayStart'] >= 0
+                && $catalog['dayEnd'] <= 1440 && $catalog['dayEnd'] > $catalog['dayStart']
+                && is_bool($catalog['truncated'] ?? null) && is_array($catalog['posts'] ?? null)
+                && array_is_list($catalog['posts']) && count($catalog['posts']) <= 100);
+            $posts = [];
+            foreach ($catalog['posts'] as $post) {
+                self::check(is_array($post) && is_string($post['id'] ?? null)
+                    && preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $post['id']) === 1
+                    && is_string($post['name'] ?? null) && mb_strlen($post['name']) <= 255
+                    && is_array($post['groups'] ?? null) && array_is_list($post['groups'])
+                    && count($post['groups']) <= 100);
+                foreach ($post['groups'] as $group) {
+                    self::check(is_string($group) && mb_strlen($group) <= 255);
+                }
+                $posts[] = ['id' => $post['id'], 'name' => $post['name'], 'groups' => $post['groups']];
+            }
+            $capabilities = ['capabilities' => [
+                'dayStart' => $catalog['dayStart'], 'dayEnd' => $catalog['dayEnd'],
+                'truncated' => $catalog['truncated'], 'posts' => $posts,
+            ]];
+        }
         return [
             'version' => 1, 'connectionId' => $payload['connectionId'], 'advisory' => true,
             'generatedAt' => $data['generatedAt'], 'utcOffset' => $data['utcOffset'], 'routes' => $routes,
-        ];
+        ] + $capabilities;
     }
 }
+

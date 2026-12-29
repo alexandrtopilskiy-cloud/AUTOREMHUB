@@ -18,6 +18,8 @@ use App\Enums\UserRole;
 use App\Exceptions\ApiException;
 use App\Exceptions\StoReservationException;
 use App\Models\RepairRequest;
+use App\Models\RequestEvent;
+use App\Models\RequestStatusPeriod;
 use App\Models\Station;
 use App\Models\StoIntegration;
 use App\Models\WorkType;
@@ -38,8 +40,16 @@ final class StoReservationOutbox
 
     public function __construct(private readonly StoIntegrationApiClient $client) {}
 
-    private static function allowedStage(string $action, int $stage): bool
+    private static function isExpiry(?array $intent): bool
     {
+        return ($intent['expiry'] ?? false) === true;
+    }
+
+    private static function allowedStage(string $action, int $stage, ?array $intent = null): bool
+    {
+        if (self::isExpiry($intent)) {
+            return $action === 'release' && in_array($stage, [1, 2, 3], true);
+        }
         return in_array($stage, match ($action) {
             'hold', 'release' => [1],
             'rebook' => [1, 2, 3],
@@ -102,6 +112,12 @@ final class StoReservationOutbox
             $query->lockForUpdate();
         }
         return $query->first();
+    }
+
+    /** Used only to hide an invalid pre-arrival return in the editor. */
+    public function hasConfirmedReservation(RepairRequest $request): bool
+    {
+        return $this->binding($request)?->remote_state === 'CONFIRMED';
     }
 
     private function hasUnresolved(RepairRequest $request): bool
@@ -216,6 +232,7 @@ final class StoReservationOutbox
                 'revision' => (int) $binding->remote_revision,
             ],
             'operations' => $payload['availability']['operations'],
+            'matchesWork' => $previous->work_snapshot_hash === $this->workSnapshotHash($request),
             'route' => self::decode($binding->remote_route),
         ];
     }
@@ -227,13 +244,18 @@ final class StoReservationOutbox
         if (!$replacement) {
             return 'hold';
         }
-        // STO rebook preserves operation identity, order and elapsed
-        // durations. A change to the work plan needs a different flow.
-        if ($replacement['operations'] !== $availability['operations']
-            || array_column($replacement['route']['segments'], 'operationId') !== array_column($route['segments'], 'operationId')) {
+        // A server-derived plan replacement is only allowed in manager
+        // routing. Ordinary time decisions keep the exact saved operation set.
+        $replacePlan = ($availability['replacePlan'] ?? false) === true;
+        if ($replacePlan && ($request->stage !== RepairStage::ManagerRouting
+            || ($replacement['matchesWork'] && $replacement['operations'] === $availability['operations']))) {
             $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
         }
-        if ($replacement['route'] == $route) {
+        if (!$replacePlan && ($replacement['operations'] !== $availability['operations']
+            || array_column($replacement['route']['segments'], 'operationId') !== array_column($route['segments'], 'operationId'))) {
+            $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
+        }
+        if (!$replacePlan && $replacement['route'] == $route) {
             $this->conflict('STO_RESERVATION_ROUTE_UNCHANGED');
         }
         return 'rebook';
@@ -349,8 +371,8 @@ final class StoReservationOutbox
         return [
             'action' => $row->action, 'status' => $row->status,
             'revision' => (int) $row->revision,
-            'targetStage' => $managerAdvance || $row->action === 'rebook' ? ($intent['targetStage'] ?? null) : ($reassignment ? 1 : ($row->action === 'release' ? 0 : 4)),
-            'kind' => $managerAdvance ? 'manager_advance' : ($row->action === 'rebook' ? 'time_rebook' : ($reassignment ? 'station_reassignment' : 'stage_transition')),
+            'targetStage' => self::isExpiry($intent) ? RepairStage::NotPerformed->value : ($managerAdvance || $row->action === 'rebook' ? ($intent['targetStage'] ?? null) : ($reassignment ? 1 : ($row->action === 'release' ? 0 : 4))),
+            'kind' => self::isExpiry($intent) ? 'expiry' : ($managerAdvance ? 'manager_advance' : ($row->action === 'rebook' ? 'time_rebook' : ($reassignment ? 'station_reassignment' : 'stage_transition'))),
         ];
     }
 
@@ -413,6 +435,14 @@ final class StoReservationOutbox
     private static function assertTerminalIntent(string $action, int $stage, ?array $intent): void
     {
         if ($intent === null) {
+            return;
+        }
+        if (self::isExpiry($intent)) {
+            if (!self::allowedStage($action, $stage, $intent)
+                || array_keys($intent) !== ['expiry', 'deadline']
+                || StoAvailabilityContract::utcMillis($intent['deadline']) === null) {
+                throw new InvalidArgumentException('Invalid reservation expiry intent.');
+            }
             return;
         }
         if (self::isManagerAdvance($intent)) {
@@ -717,11 +747,11 @@ final class StoReservationOutbox
                 ->lock(RepairRequest::ROW_LOCK)->firstOrFail();
             $stage = $request->stage->value;
             if ($request->revision !== $revision
-                || !self::allowedStage($action, $stage)) {
+                || !self::allowedStage($action, $stage, $transitionIntent)) {
                 $this->conflict('STO_STALE_REQUEST');
             }
             self::assertTerminalIntent($action, $stage, $transitionIntent);
-            if ($transitionIntent !== null) {
+            if ($transitionIntent !== null && !self::isExpiry($transitionIntent)) {
                 $this->terminalActor($request, $action, $transitionIntent);
             }
             $connection = $this->currentConnection($request);
@@ -730,6 +760,9 @@ final class StoReservationOutbox
             }
             StoReservationContract::assertToken($connection->outgoing_token);
             $binding = $this->binding($request, true);
+            if (self::isExpiry($transitionIntent)) {
+                $this->assertExpiry($binding, $transitionIntent);
+            }
             // Idempotency and the unresolved-command fence span every cycle,
             // not only the most recent binding.
             $previous = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)
@@ -738,6 +771,10 @@ final class StoReservationOutbox
                 $this->conflict('STO_COMMAND_CONFLICT');
             }
             if (!$previous) {
+                if ($action === 'confirm' && config('sto_integration.reservation_expiry')
+                    && $this->expiredDeadline($binding) !== null) {
+                    $this->conflict('STO_RESERVATION_EXPIRED');
+                }
                 $lastRevision = DB::table(self::COMMANDS)->where('repair_request_id', $request->id)->max('revision');
                 if ($this->hasUnresolved($request) || ($lastRevision !== null && $revision <= (int) $lastRevision)) {
                     $this->conflict('STO_RESERVATION_RECONCILIATION_REQUIRED');
@@ -762,6 +799,10 @@ final class StoReservationOutbox
             }
             $commandId = $previous?->command_id ?? (string) Str::uuid();
             $placement = in_array($action, ['hold', 'rebook'], true);
+            if (($availability['replacePlan'] ?? false) && ($action !== 'rebook' || $stage !== 1
+                || !self::isManagerAdvance($transitionIntent))) {
+                $this->conflict('STO_RESERVATION_OPERATION_SET_CHANGED');
+            }
             $reservationId = $previous ? $previous->reservation_id : ($action === 'hold' ? null : $binding?->remote_reservation_id);
             $currentRoute = $placement ? null : ($previous ? self::decode($previous->current_route) : self::decode($binding?->remote_route));
             if ($placement) {
@@ -834,9 +875,16 @@ final class StoReservationOutbox
     private function claim(): ?object
     {
         return DB::transaction(function (): ?object {
+            // One reservation command in flight per journal. The transaction
+            // lock protects the claim even when two scheduler processes run.
+            DB::select('SELECT pg_advisory_xact_lock(681204, 12)');
+            if (DB::table(self::COMMANDS)->where('status', 'pending')->where('lease_until', '>', now())->exists()) {
+                return null;
+            }
             $row = DB::table(self::COMMANDS)->where('status', 'pending')->where('next_attempt_at', '<=', now())
                 ->where(fn ($query) => $query->whereNull('lease_until')->orWhere('lease_until', '<=', now()))
-                ->orderBy('next_attempt_at')->orderBy('command_id')->lock('for update skip locked')->first();
+                ->orderByRaw("CASE WHEN action IN ('release', 'confirm') THEN 0 ELSE 1 END")
+                ->orderBy('repair_request_id')->orderBy('next_attempt_at')->orderBy('command_id')->lockForUpdate()->first();
             if (!$row) {
                 return null;
             }
@@ -856,7 +904,7 @@ final class StoReservationOutbox
             || $request->uuid !== $binding->request_uuid || (int) $request->tenant_id !== (int) $binding->tenant_id
             || (int) $request->assigned_station_id !== (int) $binding->station_id
             || $request->revision !== (int) $command->revision || $request->stage->value !== (int) $command->source_stage
-            || !self::allowedStage($command->action, $request->stage->value)) {
+            || !self::allowedStage($command->action, $request->stage->value, self::decode($command->transition_intent))) {
             return false;
         }
         try {
@@ -864,7 +912,9 @@ final class StoReservationOutbox
                 return false;
             }
             $intent = self::decode($command->transition_intent);
-            if ($intent !== null) {
+            if (self::isExpiry($intent)) {
+                $this->assertExpiry($binding, $intent);
+            } elseif ($intent !== null) {
                 $actor = $this->terminalActor($request, $command->action, $intent);
                 if ($command->action === 'rebook' && !self::isManagerAdvance($intent)
                     && app(RepairRequestService::class)->prepareRebookDecision(
@@ -969,6 +1019,10 @@ final class StoReservationOutbox
             // stage/approval/event side effect.
             DB::transaction(function () use ($request, $command): void {
                 $intent = self::decode($command->transition_intent);
+                if (self::isExpiry($intent)) {
+                    $this->finishExpiry($request, $intent);
+                    return;
+                }
                 $actor = $this->terminalActor($request, $command->action, $intent);
                 $service = app(RepairRequestService::class);
                 if (self::isManagerAdvance($intent)) {
@@ -1079,7 +1133,7 @@ final class StoReservationOutbox
         $intent = self::decode($command->transition_intent);
         self::assertTerminalIntent($command->action, (int) $command->source_stage, $intent);
         $expected = StoReservationContract::command($command->action, $payload, $command->reservation_id, $route);
-        if (!self::allowedStage($command->action, (int) $command->source_stage)
+        if (!self::allowedStage($command->action, (int) $command->source_stage, $intent)
             || (int) $command->repair_request_id !== (int) $binding->repair_request_id
             || $expected['connectionId'] !== $binding->connection_id || $expected['requestId'] !== $binding->request_uuid
             || $expected['revision'] !== (int) $command->revision || $payload['commandId'] !== $command->command_id
@@ -1454,6 +1508,93 @@ final class StoReservationOutbox
         $this->complete($command, $binding, $payload, $receipt, 'command');
     }
 
+    /** The verified remote start, never the editable desired visit. */
+    private function expiredDeadline(?object $binding): ?string
+    {
+        $start = self::decode($binding?->remote_route)['start'] ?? null;
+        $millis = StoAvailabilityContract::utcMillis($start);
+        return $millis !== null && $millis <= now()->getTimestampMs() ? $start : null;
+    }
+
+    private function assertExpiry(?object $binding, array $intent): void
+    {
+        if (!$binding || !in_array($binding->remote_state, ['HELD', 'RELEASED'], true)
+            || $this->expiredDeadline($binding) !== $intent['deadline']) {
+            $this->conflict('STO_RESERVATION_EXPIRY_CHANGED');
+        }
+    }
+
+    /** Enqueue only verified, unresolved-free preliminary holds. A pending
+     * confirmation accepted before the deadline is never cancelled in flight. */
+    public function enqueueExpired(int $limit = 20): int
+    {
+        if (!self::flowEnabled() || !config('sto_integration.reservation_expiry')) {
+            return 0;
+        }
+        $ids = DB::table(self::BINDINGS.' as b')->join('repair_requests as r', 'r.id', '=', 'b.repair_request_id')
+            ->where('b.remote_state', 'HELD')->whereIn('r.stage', [1, 2, 3])
+            ->whereRaw("(b.remote_route::jsonb->>'start')::timestamptz <= ?", [now()->utc()->toIso8601String()])
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from(self::COMMANDS.' as c')
+                ->whereColumn('c.repair_request_id', 'r.id')->where('c.status', '<>', 'delivered'))
+            ->orderBy('r.id')->limit(max(1, min(100, $limit)))->pluck('r.id');
+        $count = 0;
+        foreach ($ids as $id) {
+            try {
+                $queued = DB::transaction(function () use ($id): bool {
+                    $request = RepairRequest::query()->whereKey($id)->lock(RepairRequest::ROW_LOCK)->first();
+                    if (!$request || !in_array($request->stage->value, [1, 2, 3], true)
+                        || $this->hasUnresolved($request)) {
+                        return false;
+                    }
+                    $binding = $this->binding($request, true);
+                    if ($binding?->remote_state !== 'HELD' || ($deadline = $this->expiredDeadline($binding)) === null
+                        || !$this->currentConnection($request) || $request->documents()->exists()) {
+                        return false;
+                    }
+                    $this->assertDeliveredEffect($request, $binding, 'HELD', ['hold', 'rebook'], false);
+                    $request->revision++;
+                    $request->save();
+                    $this->enqueue($request->tenant_id, $request->uuid, $request->revision, 'release',
+                        transitionIntent: ['expiry' => true, 'deadline' => $deadline]);
+                    return true;
+                });
+                $count += (int) $queued;
+            } catch (\Throwable $error) {
+                report($error);
+            }
+        }
+        return $count;
+    }
+
+    private function finishExpiry(RepairRequest $request, array $intent): void
+    {
+        $binding = $this->binding($request, true);
+        $this->assertExpiry($binding, $intent);
+        $this->assertDeliveredEffect($request, $binding, 'RELEASED', ['release'], true);
+        if (!in_array($request->stage->value, [1, 2, 3], true) || $request->documents()->exists()) {
+            $this->conflict('STO_RESERVATION_EXPIRY_CHANGED');
+        }
+        $from = $request->stage->value;
+        $responsible = [1 => 'УК', 2 => 'СТО', 3 => 'Заказчик'][$from];
+        $now = now();
+        if ($request->periods()->whereNull('exited_at')->update(['exited_at' => $now]) !== 1) {
+            $this->conflict('STO_RESERVATION_EXPIRY_CHANGED');
+        }
+        $request->stage = RepairStage::NotPerformed;
+        $request->revision++;
+        $request->save();
+        RequestStatusPeriod::query()->create([
+            'repair_request_id' => $request->id, 'stage' => RepairStage::NotPerformed->value,
+            'entered_at' => $now, 'exited_at' => $now, 'actor_id' => null,
+        ]);
+        RequestEvent::query()->create([
+            'repair_request_id' => $request->id, 'actor_id' => null, 'actor_label' => 'Система',
+            'action' => 'sto_reservation_expired', 'comment' => 'Не согласовано до начала работ: '.$responsible,
+            'details' => ['from' => $from, 'deadline' => $intent['deadline'], 'responsible' => $responsible],
+            'stage' => RepairStage::NotPerformed->value, 'revision' => $request->revision, 'occurred_at' => $now,
+        ]);
+    }
+
     public function deliverDue(int $limit = 20): int
     {
         $count = 0;
@@ -1464,3 +1605,4 @@ final class StoReservationOutbox
         return $count;
     }
 }
+

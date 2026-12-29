@@ -131,6 +131,65 @@ final class StoIntegrationApiClient
         return StoReservationContract::decode($response, $expected);
     }
 
+    /** Exact receipt validation. Retrying the same persisted command is safe. */
+    public function productionCommand(string $token, string $reservationId, array $payload): array
+    {
+        StoReservationContract::assertToken($token);
+        if (!preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $reservationId)) {
+            return ['ok' => false, 'error' => 'invalid_reservation_id'];
+        }
+        $response = $this->client($token)->post('reservations/'.$reservationId.'/production', $payload);
+        $data = $response->json();
+        if (!$response->successful()) {
+            $error = $data['error'] ?? null;
+            return ['ok' => false, 'error' => is_string($error) && preg_match('/^[a-z_]{1,64}$/D', $error) ? $error : 'peer_failure'];
+        }
+        if (!is_array($data) || ($data['version'] ?? null) !== 1 || ($data['reservationId'] ?? null) !== $reservationId) {
+            return ['ok' => false, 'error' => 'invalid_receipt'];
+        }
+        foreach (['connectionId', 'requestId', 'commandId', 'revision', 'stage'] as $key) {
+            if (($data[$key] ?? null) !== $payload[$key]) {
+                return ['ok' => false, 'error' => 'invalid_receipt'];
+            }
+        }
+        $order = $data['orderId'] ?? null;
+        if (!array_key_exists('orderId', $data) || (in_array($payload['stage'], [7, 10], true)
+            ? !is_string($order) || !preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $order)
+                || ($payload['stage'] === 10 && $order !== ($payload['payment']['orderId'] ?? null))
+            : $order !== null)) {
+            return ['ok' => false, 'error' => 'invalid_receipt'];
+        }
+        return ['ok' => true, 'orderId' => $order];
+    }
+
+    /** Read-only preflight of an acknowledged production snapshot, never a posting command. */
+    public function productionReadiness(string $token, string $reservationId, array $payload): array
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $reservationId)) {
+            return ['ok' => false, 'error' => 'invalid_reservation_id'];
+        }
+        try {
+            StoReservationContract::assertToken($token);
+            $response = $this->client($token)->post('reservations/'.$reservationId.'/production/readiness', $payload);
+            $data = $response->json();
+        } catch (\Throwable) {
+            return ['ok' => false, 'error' => 'transport_failure'];
+        }
+        if (!$response->successful()) {
+            $error = $data['error'] ?? null;
+            return ['ok' => false, 'error' => is_string($error) && preg_match('/^[a-z_]{1,64}$/D', $error) ? $error : 'peer_failure'];
+        }
+        if (!is_array($data) || ($data['version'] ?? null) !== 1 || ($data['ready'] ?? null) !== true || ($data['reservationId'] ?? null) !== $reservationId) {
+            return ['ok' => false, 'error' => 'invalid_receipt'];
+        }
+        foreach (['connectionId', 'requestId', 'commandId', 'revision', 'stage'] as $key) {
+            if (($data[$key] ?? null) !== $payload[$key]) {
+                return ['ok' => false, 'error' => 'invalid_receipt'];
+            }
+        }
+        return ['ok' => true];
+    }
+
     public function ping(string $connectionId, string $token): bool
     {
         $response = $this->client($token)->get('ping');

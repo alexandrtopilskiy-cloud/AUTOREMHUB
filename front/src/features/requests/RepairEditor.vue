@@ -14,7 +14,7 @@ import TransitionDialog from './TransitionDialog.vue';
 import StationDecisionDialog from './StationDecisionDialog.vue';
 import CustomerSlotDecisionDialog from './CustomerSlotDecisionDialog.vue';
 import { formatStoTime } from './stoTimeView.js';
-import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, stoReservationCompletionMessage, routingSearch, exactRoutingOption } from '../../api/stoScheduling.js';
+import { stoTimeRebookMode, stoReservationStatus, stoReservationPendingMessage, stoReservationCompletionMessage, routingSearch, exactRoutingOption, isMultiDayRoute } from '../../api/stoScheduling.js';
 import AcceptanceActPanel from './AcceptanceActPanel.vue';
 import WorkChangePanel from './WorkChangePanel.vue';
 import WorkLineDialog from './WorkLineDialog.vue';
@@ -117,8 +117,8 @@ const showRepairBlock = computed(
   () =>
     !isCustomer.value ||
     (props.request.permissions?.canViewRepairEstimate ??
-      (props.request.stage >= 3 ||
-        props.request.statusPeriods?.some((row) => Number(row.stage) >= 3))),
+      ((props.request.stage >= 3 && props.request.stage !== 11) ||
+        props.request.statusPeriods?.some((row) => Number(row.stage) >= 3 && Number(row.stage) !== 11))),
 );
 function deferSelected(kind) {
   emit('defer-recommendations', {
@@ -136,6 +136,8 @@ const stageOneManager = computed(() => props.user.role === 'manager' && props.re
   && (props.request.stoStageOneTiming != null || props.request.permissions?.editableFields?.includes('slot')));
 const stageOneMode = computed(() => stageOneManager.value ? stoTimeRebookMode(props.request) : 'legacy');
 const routingPreview = ref(null);
+const routingInspection = ref(false);
+const workdayTime = minutes => String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
 const routingError = ref('');
 const routingBusy = ref(false);
 const stageOneNeedsHold = computed(() => stageOneManager.value && stageOneMode.value === 'select'
@@ -151,7 +153,7 @@ async function submitRoutingOption(preview, selectionKey) {
   catch { /* родитель отображает ошибку; повторный POST не выполняется */ }
 }
 
-async function routeAtDesiredTime(confirmDeclinedStation) {
+async function routeAtDesiredTime(confirmDeclinedStation, inspectOnly = false) {
   if (routingBusy.value) return;
   routingBusy.value = true;
   routingError.value = '';
@@ -162,7 +164,8 @@ async function routeAtDesiredTime(confirmDeclinedStation) {
         || stageOneMode.value !== 'select') return;
     preview.confirmDeclinedStation = confirmDeclinedStation === true;
     const exact = exactRoutingOption(preview);
-    if (exact) await submitRoutingOption(preview, exact.selectionKey);
+    routingInspection.value = inspectOnly;
+    if (!inspectOnly && exact && !isMultiDayRoute(exact, preview.utcOffset)) await submitRoutingOption(preview, exact.selectionKey);
     else routingPreview.value = preview;
   } catch (error) {
     routingError.value = error.message;
@@ -184,6 +187,23 @@ watch(() => ({
     stoTimeCompletion.value = stoReservationCompletionMessage(previous, current);
   }
 }, {immediate: true});
+const customerConfirmationAccepted = computed(() => props.user.role === 'customer' && props.request.customerConfirmationAccepted === true);
+const stoProductionPending = computed(() => props.request.stoProduction?.status === 'pending');
+const stoProductionBlocked = computed(() => stoProductionPending.value && [6, 7].includes(props.request.stage));
+const productionDiagnostic = computed(() => props.request.stoProduction?.errorMessage ?? ({
+  manager_required: 'Назначьте ответственного менеджера в записи на СТО.',
+  mechanic_time_required: 'Укажите механиков и фактическое время в записи на СТО.',
+  part_mapping_required: 'Сопоставьте запчасти СТО с номенклатурой в записи на СТО.',
+  invalid_part_mapping: 'Проверьте номенклатуру и единицы измерения на СТО.',
+  invalid_mechanic: 'Проверьте действующих механиков на СТО.',
+  invalid_manager: 'Проверьте действующего менеджера на СТО.',
+  amount_mismatch: 'Сумма заявки не совпадает с суммой строк. Требуется сверка.',
+  order_validation_failed: 'Не удалось провести заказ-наряд на СТО. Требуется сверка.',
+  invalid_acceptance_time: 'Требуется сверка даты приёмки автомобиля.',
+  invalid_work_amount: 'Требуется сверка нормы и суммы работ.',
+  invalid_part_amount: 'Требуется сверка стоимости запчастей.',
+  missing_vehicle_details: 'Требуется сверка автомобиля на СТО.',
+}[props.request.stoProduction?.error] ?? (props.request.stoProduction?.error ? 'Не получено подтверждение от СТО. Повтор выполняется автоматически.' : 'Синхронизация выполняется автоматически.')));
 async function refreshStoTime() {
   try { await props.perform('refreshStoTime'); } catch { /* родитель отображает ошибку */ }
 }
@@ -1271,7 +1291,10 @@ onMounted(() => {
       </p>
     </div>
 
-    <div v-if="stoTimeFenced" class="manager-parts-banner" role="status">
+    <div v-if="customerConfirmationAccepted" class="info-banner" role="status">
+      Время визита согласовано. Дополнительных действий не требуется.
+    </div>
+    <div v-else-if="stoTimeFenced" class="manager-parts-banner" role="status">
       <span v-if="stoTimeProcessing" class="sto-reservation-spinner" aria-hidden="true"></span>
       <span v-if="stoTimeStatus === 'needs_review'">
         <strong>Требуется сверка операции с резервом СТО.</strong> Заявка заблокирована до устранения расхождения.
@@ -1280,14 +1303,29 @@ onMounted(() => {
         <strong>Результат операции с резервом СТО неизвестен.</strong> Обновите заявку, прежде чем повторять действие.
       </span>
       <span v-else>
-        <strong>{{ stoReservationPendingMessage(request) }}</strong> Дождитесь ответа STO.ARH. Состояние обновляется автоматически; повторно отправлять запрос не нужно.
+        <strong>{{ stoReservationPendingMessage(request) }}</strong> Этап и назначенная СТО не меняются до подтверждения. Состояние обновляется автоматически; повторно отправлять запрос не нужно.
       </span>
       <button type="button" class="ghost-btn" :disabled="busy" @click="refreshStoTime">Обновить состояние</button>
     </div>
 
-    <div v-if="stoTimeCompletion && !stoTimeFenced" class="sto-reservation-complete" role="status">
+    <div v-if="stoTimeCompletion && !stoTimeFenced && !customerConfirmationAccepted" class="sto-reservation-complete" role="status">
       <span>{{ stoTimeCompletion }}</span>
       <button type="button" class="ghost-btn" @click="stoTimeCompletion = ''">Закрыть</button>
+    </div>
+
+    <div v-if="stoProductionPending" class="manager-parts-banner" role="status">
+      <span><strong>{{ request.stoProduction.stage === 10 ? 'Оплата на СТО синхронизируется.' : request.stoProduction.stage === 7 ? 'Ожидается проведение заказ-наряда на СТО.' : 'Производственный статус СТО синхронизируется.' }}</strong> {{ productionDiagnostic }}</span>
+      <button type="button" class="ghost-btn" :disabled="busy || dirty" @click="refreshStoTime">Обновить состояние</button>
+    </div>
+    <div v-else-if="request.stoProduction?.stage === 10 && request.stoProduction.status === 'delivered'" class="manager-parts-banner manager-parts-banner--success" role="status">
+      <strong>Оплата на СТО проведена.</strong>
+    </div>
+    <div v-else-if="request.stoProduction?.stage === 7 && request.stoProduction.status === 'delivered'" class="manager-parts-banner manager-parts-banner--success" role="status">
+      <strong>Заказ-наряд на СТО проведён.</strong>
+    </div>
+
+    <div v-else-if="request.stoProduction && user.role === 'station' && [5, 6].includes(request.stage)" class="manager-parts-banner" role="status">
+      <span>Перед {{ request.stage === 5 ? 'завершением ремонта' : 'выдачей автомобиля' }} проверьте производственный учёт в записи на СТО: менеджер, механики, фактическое время и запчасти СТО. Проверка выполняется при переходе автоматически.</span>
     </div>
 
     <!-- Вкладки ЗР: стартовая вкладка зависит от этапа -->
@@ -1483,6 +1521,9 @@ onMounted(() => {
         </div>
       </div>
 
+      <button v-if="stageOneManager && stageOneMode === 'select'" type="button" class="ghost-btn"
+        :disabled="busy || dirty || routingBusy || stoTimeFenced"
+        @click="routeAtDesiredTime(false, true)">Возможности и свободное время СТО</button>
       <FormAlert v-if="routingError">{{ routingError }}</FormAlert>
       <p v-if="stageOneBlocked && !stoTimeFenced" role="status">
         Выбор времени СТО недоступен. Назначьте и сохраните СТО или обновите заявку.
@@ -1691,7 +1732,7 @@ onMounted(() => {
         </p>
 
         <p
-          v-if="isCustomer && request.stage === 3"
+          v-if="isCustomer && request.stage === 3 && !customerConfirmationAccepted"
           class="info-banner repair-consensus-banner"
         >
           Работы, запчасти и время визита согласованы УК и СТО. Подтвердите
@@ -2080,12 +2121,13 @@ onMounted(() => {
     </label>
     <!-- Переход -->
     <div
+      v-if="!customerConfirmationAccepted"
       class="route-action"
       :class="{ 'route-action-compact': isManager || isCustomer }"
     >
       <div class="route-save-state">
         <div class="route-save-message">
-          <strong v-if="stoTimeProcessing" class="unsaved-label sto-reservation-footer"><span class="sto-reservation-spinner" aria-hidden="true"></span> Ожидается ответ STO.ARH</strong>
+          <strong v-if="stoTimeProcessing" class="unsaved-label sto-reservation-footer"><span class="sto-reservation-spinner" aria-hidden="true"></span> Ожидается ответ СТО</strong>
           <strong v-else-if="stoTimeFenced" class="unsaved-label">Ожидается сверка с СТО</strong>
           <strong v-else-if="dirty" class="unsaved-label">
             Изменения не сохранены
@@ -2240,7 +2282,7 @@ onMounted(() => {
               ? routeActionTitle
               : 'Далее по маршруту'
           "
-          :disabled="busy || stoTimeFenced || dirty || stageOneBlocked || routingBusy || advanceBlockedByWorkChange || advanceBlockedByNoWorks"
+          :disabled="busy || stoTimeFenced || dirty || stageOneBlocked || routingBusy || advanceBlockedByWorkChange || advanceBlockedByNoWorks || stoProductionBlocked"
           @click="openNext"
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>
@@ -2249,11 +2291,23 @@ onMounted(() => {
     </div>
 
     <dialog v-if="routingPreview && !stoTimeFenced" open class="action-dialog">
-      <h3>Желаемое время недоступно</h3>
-      <p v-if="!routingPreview.routes.length">Нет свободных вариантов на ближайшие 7 дней. Измените желаемую дату визита.</p>
-      <p v-else>Выберите другое свободное время. Заявка будет передана после подтверждения резерва.</p>
+      <h3>{{ routingInspection ? 'Возможности и свободное время СТО' : exactRoutingOption(routingPreview) ? 'Ремонт займёт несколько дней' : 'Желаемое время недоступно' }}</h3>
+      <div v-if="routingPreview.capabilities">
+        <p>Рабочее время: {{ workdayTime(routingPreview.capabilities.dayStart) }}–{{ workdayTime(routingPreview.capabilities.dayEnd) }}</p>
+        <ul>
+          <li v-for="post in routingPreview.capabilities.posts" :key="post.id">
+            {{ post.name }} — {{ post.groups.join(', ') || 'Нет настроенных работ' }}
+          </li>
+        </ul>
+        <p v-if="routingPreview.capabilities.truncated">Список возможностей неполный.</p>
+      </div>
+      <p v-else-if="routingInspection">Перечень возможностей СТО пока недоступен.</p>
+      <p v-if="!routingPreview.routes.length">Нет свободных вариантов на ближайший 31 день. Измените желаемую дату визита.</p>
+      <p v-else-if="routingInspection">Доступные варианты по текущему составу работ. Просмотр не создаёт резерв.</p>
+      <p v-else>Выберите время. Если работа продолжается на следующий день, пост остаётся за автомобилем и ночью. Заявка будет передана после подтверждения резерва.</p>
       <div v-for="route in routingPreview.routes" :key="route.selectionKey">
-        <button type="button" class="ghost-btn" :disabled="busy || dirty || routingBusy"
+        <p v-if="routingInspection">{{ formatStoTime(route.start, routingPreview.utcOffset) }} — {{ formatStoTime(route.end, routingPreview.utcOffset) }} {{ route.postNames?.join(', ') }}</p>
+        <button v-else type="button" class="ghost-btn" :disabled="busy || dirty || routingBusy"
           @click="submitRoutingOption(routingPreview, route.selectionKey)">
           {{ formatStoTime(route.start, routingPreview.utcOffset) }} — {{ formatStoTime(route.end, routingPreview.utcOffset) }}
         </button>
@@ -2337,7 +2391,7 @@ onMounted(() => {
   </section>
 </template>
 
-<style>
+<style scoped>
 .sto-reservation-spinner {
   display: inline-block;
   flex: 0 0 16px;

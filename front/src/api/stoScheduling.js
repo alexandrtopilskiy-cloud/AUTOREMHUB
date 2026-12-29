@@ -29,7 +29,7 @@ function planningInput(request, from, to, limit, operations, routing = false) {
         const configured = request.stoStageOneTiming.planningMode === 'configured';
         const ids = new Set(lines.map(line => line.id));
         if (ids.size !== lines.length || operations.some(op => !ids.has(op.operationId)
-            || !Number.isInteger(op.durationMinutes) || op.durationMinutes < 1 || op.durationMinutes > 1440
+            || !Number.isInteger(op.durationMinutes) || op.durationMinutes < 1 || op.durationMinutes > 44640
             || !Array.isArray(op.dependsOn) || op.dependsOn.some(id => !ids.has(id) || id === op.operationId)
             || new Set(op.dependsOn).size !== op.dependsOn.length)
             || new Set(operations.map(op => op.operationId)).size !== lines.length) {
@@ -65,6 +65,7 @@ export function stoReservationStatus(request, submission) {
 
 export function stoReservationPendingMessage(request) {
     const intent = request?.stoReservationTransition;
+    if (intent?.kind === 'expiry') return 'Срок согласования истёк. Освобождается резерв СТО.';
     if (intent?.kind === 'manager_advance') return 'Ожидается резервирование времени и передача заявки.';
     if (intent?.kind === 'station_reassignment') return 'Ожидается освобождение резерва прежней СТО.';
     if (intent?.action === 'confirm') return 'Ожидается подтверждение записи СТО.';
@@ -72,15 +73,16 @@ export function stoReservationPendingMessage(request) {
     return 'Перенос времени СТО обрабатывается.';
 }
 
-// Only a newer authoritative request at the intended *different* stage
-// proves the lifecycle transition completed. A missing marker alone does not.
+// A newer authoritative request at the intended different stage proves
+// completion; disappearance of a local pending marker alone does not.
 export function stoReservationCompletionMessage(previous, current) {
     const intent = previous?.intent;
     if (!intent || previous.id !== current?.id || current.status
         || !Number.isInteger(intent.revision) || !Number.isInteger(current.revision)
         || current.revision <= intent.revision || previous.stage === current.stage
         || intent.targetStage !== current.stage) return "";
-    const action = intent.kind === "time_rebook" ? "Время визита перенесено."
+    const action = intent.kind === "expiry" ? "Срок согласования истёк. Резерв СТО освобождён."
+        : intent.kind === "time_rebook" ? "Время визита перенесено."
         : intent.kind === "manager_advance" ? "Время зарезервировано."
         : intent.action === "confirm" ? "Запись СТО подтверждена."
         : intent.action === "release" ? "Резерв СТО освобождён." : "";
@@ -95,7 +97,12 @@ export function routingSearch(request) {
     }
     const start = Date.parse(request.slot + ':00Z');
     if (!Number.isFinite(start)) throw new Error('Укажите желаемое время визита.');
-    return {from: new Date(start).toISOString(), to: new Date(start + 7 * DAY_MS).toISOString(), routing: true};
+    return {from: new Date(start).toISOString(), to: new Date(start + 31 * DAY_MS).toISOString(), routing: true};
+}
+
+export function isMultiDayRoute(route, utcOffset) {
+    const date = value => new Date(Date.parse(value) + utcOffset * 60000).toISOString().slice(0, 10);
+    return date(route.start) !== date(route.end);
 }
 
 export function exactRoutingOption(preview) {
@@ -127,7 +134,10 @@ export function createStoSchedulingApi(http) {
             // replacement metadata to the selection endpoint from the browser.
             return {requestId: request.id, stage: request.stage, ...planning,
                 ...(routing ? {preferredStart: result.preferredStart} : {}),
-                utcOffset: result.utcOffset, routes: result.routes.map(({selectionKey, start, end}) => ({selectionKey, start, end}))};
+                utcOffset: result.utcOffset, ...(result.capabilities ? {capabilities: result.capabilities} : {}),
+                routes: result.routes.map(({selectionKey, start, end, segments}) => ({selectionKey, start, end,
+                    ...(result.capabilities ? {postNames: [...new Set((segments || []).map(segment =>
+                        result.capabilities.posts.find(post => post.id === segment.workplaceId)?.name).filter(Boolean))]} : {})}))};
         },
 
         async selectStoTime(request, preview, selectionKey, comment = "") {
