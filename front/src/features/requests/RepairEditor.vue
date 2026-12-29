@@ -2391,7 +2391,7 @@ onMounted(() => {
   </section>
 </template>
 
-<style scoped>
+<style>
 .sto-reservation-spinner {
   display: inline-block;
   flex: 0 0 16px;
